@@ -123,11 +123,11 @@ pub fn scan(done: impl FnOnce() + Send + 'static) {
 
 fn pairing_text(code: i32) -> String {
     match DevicePairingResultStatus(code) {
-        DevicePairingResultStatus::Paired => t!("Устройство подключено", "Device paired", ja: "デバイスをペアリングしました", pt: "Dispositivo pareado", zh: "设备已配对").into(),
-        DevicePairingResultStatus::AlreadyPaired => t!("Уже сопряжено", "Already paired", ja: "すでにペアリング済みです", pt: "Já pareado", zh: "已配对").into(),
-        DevicePairingResultStatus::AuthenticationFailure | DevicePairingResultStatus::AuthenticationNotAllowed => t!("Сопряжение отклонено устройством", "The device refused to pair", ja: "デバイスがペアリングを拒否しました", pt: "O dispositivo recusou o pareamento", zh: "设备拒绝配对").into(),
-        DevicePairingResultStatus::RequiredHandlerNotRegistered | DevicePairingResultStatus::RejectedByHandler => t!("Для этого устройства нужен ввод PIN: сопрягите его в параметрах Windows", "This device needs a PIN: pair it in Windows' own settings", ja: "このデバイスには PIN が必要です。Windows の設定でペアリングしてください", pt: "Este dispositivo precisa de um PIN: pareie-o nas configurações do próprio Windows", zh: "此设备需要 PIN：请在 Windows 设置中配对").into(),
-        _ => tf!("Не удалось сопрячь (код {})", "Could not pair (code {})", ja: "ペアリングできませんでした (コード {})", pt: "Não foi possível parear (código {})", zh: "无法配对（代码 {}）", code),
+        DevicePairingResultStatus::Paired => t!("Устройство подключено", "Device paired", ja: "デバイスをペアリングしました", pt: "Dispositivo pareado", zh: "设备已配对", es: "Dispositivo emparejado", de: "Gerät gekoppelt", fr: "Appareil associé", tr: "Cihaz eşleştirildi", tw: "裝置已配對").into(),
+        DevicePairingResultStatus::AlreadyPaired => t!("Уже сопряжено", "Already paired", ja: "すでにペアリング済みです", pt: "Já pareado", zh: "已配对", es: "Ya está emparejado", de: "Bereits gekoppelt", fr: "Déjà associé", tr: "Zaten eşleştirilmiş", tw: "已配對").into(),
+        DevicePairingResultStatus::AuthenticationFailure | DevicePairingResultStatus::AuthenticationNotAllowed => t!("Сопряжение отклонено устройством", "The device refused to pair", ja: "デバイスがペアリングを拒否しました", pt: "O dispositivo recusou o pareamento", zh: "设备拒绝配对", es: "El dispositivo rechazó el emparejamiento", de: "Das Gerät hat das Koppeln abgelehnt", fr: "L’appareil a refusé l’association", tr: "Cihaz eşleştirmeyi reddetti", tw: "裝置拒絕配對").into(),
+        DevicePairingResultStatus::RequiredHandlerNotRegistered | DevicePairingResultStatus::RejectedByHandler => t!("Для этого устройства нужен ввод PIN: сопрягите его в параметрах Windows", "This device needs a PIN: pair it in Windows' own settings", ja: "このデバイスには PIN が必要です。Windows の設定でペアリングしてください", pt: "Este dispositivo precisa de um PIN: pareie-o nas configurações do próprio Windows", zh: "此设备需要 PIN：请在 Windows 设置中配对", es: "Este dispositivo necesita un PIN: emparéjalo desde la Configuración de Windows", de: "Dieses Gerät benötigt eine PIN: Koppeln Sie es in den Windows-Einstellungen", fr: "Cet appareil nécessite un code PIN : associez-le dans les paramètres de Windows", tr: "Bu cihaz PIN istiyor: Windows'un kendi ayarlarından eşleştir", tw: "此裝置需要 PIN 碼：請在 Windows 設定中進行配對").into(),
+        _ => tf!("Не удалось сопрячь (код {})", "Could not pair (code {})", ja: "ペアリングできませんでした (コード {})", pt: "Não foi possível parear (código {})", zh: "无法配对（代码 {}）", es: "No se pudo emparejar (código {})", de: "Koppeln nicht möglich (Code {})", fr: "Impossible d’associer (code {})", tr: "Eşleştirilemedi (kod {})", tw: "無法配對（代碼 {}）", code),
     }
 }
 
@@ -142,7 +142,7 @@ pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
                 if let Some(a) = args.as_ref() {
                     if a.PairingKind().is_ok_and(|k| k == DevicePairingKinds::ConfirmPinMatch || k == DevicePairingKinds::DisplayPin) {
                         let pin = a.Pin().map(|p| p.to_string()).unwrap_or_default();
-                        with(|s| s.note = tf!("PIN: {}  (сравните с устройством)", "PIN: {}  (compare with the device)", ja: "PIN: {}  (デバイスと照合してください)", pt: "PIN: {}  (compare com o dispositivo)", zh: "PIN：{}（与设备比对）", pin));
+                        with(|s| s.note = tf!("PIN: {}  (сравните с устройством)", "PIN: {}  (compare with the device)", ja: "PIN: {}  (デバイスと照合してください)", pt: "PIN: {}  (compare com o dispositivo)", zh: "PIN：{}（与设备比对）", es: "PIN: {}  (compáralo con el del dispositivo)", de: "PIN: {}  (mit dem Gerät vergleichen)", fr: "PIN : {}  (à comparer avec l’appareil)", tr: "PIN: {}  (cihazdakini karşılaştır)", tw: "PIN 碼：{}（請與裝置端比對）", pin));
                     }
                     a.Accept()?;
                 }
@@ -152,7 +152,7 @@ pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
             let r = custom.PairAsync(kinds)?.join()?;
             Ok(pairing_text(r.Status()?.0))
         })()
-        .unwrap_or_else(|e| tf!("Не удалось сопрячь: {}", "Could not pair: {}", ja: "ペアリングできませんでした: {}", pt: "Não foi possível parear: {}", zh: "无法配对：{}", e.message()));
+        .unwrap_or_else(|e| tf!("Не удалось сопрячь: {}", "Could not pair: {}", ja: "ペアリングできませんでした: {}", pt: "Não foi possível parear: {}", zh: "无法配对：{}", es: "No se pudo emparejar: {}", de: "Koppeln nicht möglich: {}", fr: "Impossible d’associer : {}", tr: "Eşleştirilemedi: {}", tw: "無法配對：{}", e.message()));
         with(|s| s.note = msg);
         BUSY.store(false, Relaxed);
         refresh(|| {});
@@ -161,14 +161,74 @@ pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
 }
 
 /// Removes a paired device.
+/// Asks the Bluetooth audio driver to connect a paired headset or speaker, as a click in Windows' own list does (#768):
+/// every audio endpoint named after the device leads to a driver filter that takes KSPROPERTY_ONESHOT_RECONNECT.
+/// Returns how many accepted; 0 for a device without audio (a mouse, a keyboard: those connect by themselves).
+unsafe fn reconnect_audio(name: &str) -> windows::core::Result<u32> {
+    use windows::{
+        Win32::{
+            Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+            Media::{Audio::*, KernelStreaming::*},
+            System::Com::*,
+        },
+        core::{GUID, Interface},
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let ends = all.EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATEMASK_ALL))?;
+        let mut done = 0;
+        for i in 0..ends.GetCount()? {
+            let one = (|| -> windows::core::Result<()> {
+                let end = ends.Item(i)?;
+                let label = end.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
+                if !label.contains(name) {
+                    return Err(windows::core::Error::empty());
+                }
+                let topology: IDeviceTopology = end.Activate(CLSCTX_ALL, None)?;
+                let filter: IPart = topology.GetConnector(0)?.GetConnectedTo()?.cast()?;
+                let id = filter.GetTopologyObject()?.GetDeviceId()?;
+                let driver = all.GetDevice(id);
+                CoTaskMemFree(Some(id.0 as _));
+                let control: IKsControl = driver?.Activate(CLSCTX_ALL, None)?;
+                let mut property = KSIDENTIFIER::default();
+                property.Anonymous.Anonymous = KSIDENTIFIER_0_0 {
+                    Set: GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d), // KSPROPSETID_BtAudio
+                    Id: 0,    // KSPROPERTY_ONESHOT_RECONNECT
+                    Flags: 1, // KSPROPERTY_TYPE_GET
+                };
+                let mut got = 0;
+                control.KsProperty(&property, size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut got)
+            })();
+            done += one.is_ok() as u32;
+        }
+        Ok(done)
+    }
+}
+
+pub fn connect(name: String, done: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let msg = if unsafe { reconnect_audio(&name) }.unwrap_or(0) > 0 {
+            tf!("Подключаю «{}»…", "Connecting \"{}\"…", ja: "「{}」に接続しています…", pt: "Conectando \"{}\"…", zh: "正在连接“{}”…", es: "Conectando «{}»…", de: "„{}“ wird verbunden …", fr: "Connexion de « {} »…", tr: "\"{}\" bağlanıyor…", tw: "正在連線「{}」…", name)
+        } else {
+            tf!("«{}» подключается сам, когда включён", "\"{}\" connects by itself when it is on", ja: "「{}」は電源が入っていると自動で接続されます", pt: "\"{}\" conecta sozinho quando está ligado", zh: "“{}”开启后会自行连接", es: "«{}» se conecta solo cuando está encendido", de: "„{}“ verbindet sich selbst, wenn eingeschaltet", fr: "« {} » se connecte seul lorsqu’il est allumé", tr: "\"{}\" açıkken kendisi bağlanır", tw: "「{}」開啟後會自行連線", name)
+        };
+        with(|s| s.note = msg);
+        std::thread::sleep(std::time::Duration::from_secs(3)); // the link takes a moment: then the list says Connected
+        BUSY.store(false, Relaxed);
+        refresh(|| {});
+        done();
+    });
+}
+
 pub fn unpair(id: String, done: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         let msg = (|| -> windows::core::Result<String> {
             let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(&id))?.join()?;
             let r = info.Pairing()?.UnpairAsync()?.join()?;
-            Ok(if r.Status()? == DeviceUnpairingResultStatus::Unpaired { t!("Устройство удалено", "Device removed", ja: "デバイスを削除しました", pt: "Dispositivo removido", zh: "设备已移除").into() } else { tf!("Не удалось удалить (код {})", "Could not remove (code {})", ja: "削除できませんでした (コード {})", pt: "Não foi possível remover (código {})", zh: "无法移除（代码 {}）", r.Status()?.0) })
+            Ok(if r.Status()? == DeviceUnpairingResultStatus::Unpaired { t!("Устройство удалено", "Device removed", ja: "デバイスを削除しました", pt: "Dispositivo removido", zh: "设备已移除", es: "Dispositivo quitado", de: "Gerät entfernt", fr: "Appareil supprimé", tr: "Cihaz kaldırıldı", tw: "裝置已移除").into() } else { tf!("Не удалось удалить (код {})", "Could not remove (code {})", ja: "削除できませんでした (コード {})", pt: "Não foi possível remover (código {})", zh: "无法移除（代码 {}）", es: "No se pudo quitar (código {})", de: "Entfernen nicht möglich (Code {})", fr: "Impossible de supprimer (code {})", tr: "Kaldırılamadı (kod {})", tw: "無法移除（代碼 {}）", r.Status()?.0) })
         })()
-        .unwrap_or_else(|e| tf!("Не удалось удалить: {}", "Could not remove: {}", ja: "削除できませんでした: {}", pt: "Não foi possível remover: {}", zh: "无法移除：{}", e.message()));
+        .unwrap_or_else(|e| tf!("Не удалось удалить: {}", "Could not remove: {}", ja: "削除できませんでした: {}", pt: "Não foi possível remover: {}", zh: "无法移除：{}", es: "No se pudo quitar: {}", de: "Entfernen nicht möglich: {}", fr: "Impossible de supprimer : {}", tr: "Kaldırılamadı: {}", tw: "無法移除：{}", e.message()));
         with(|s| s.note = msg);
         BUSY.store(false, Relaxed);
         refresh(|| {});

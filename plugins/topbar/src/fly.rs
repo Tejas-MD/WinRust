@@ -1,10 +1,30 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
+mod appicons;
+mod start;
+mod start_pins_ui;
+mod radio;
+mod calendar;
+mod tiles;
+mod menus;
+mod admin;
+pub(super) use admin::{Launcher, start_admin_key};
+mod draw;
+pub(crate) use appicons::*;
+pub(crate) use start::*;
+use radio::*;
+pub(crate) use radio::brightness_fast; // the island reads it for its readout
+use start_pins_ui::*;
+use calendar::*;
+use tiles::*;
+pub(crate) use menus::*;
+use menus::app_menu; // ours, not the bar's of the same name
+use draw::paint; // ours, not the bar's of the same name
 use super::*;
-use std::sync::Mutex;
-use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{
+    Condvar, Mutex, OnceLock, mpsc,
+    atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::{Acquire, Relaxed, Release}},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,9 +39,11 @@ pub enum Kind {
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     VolSlide,
+    Outputs,
     BrightSlide,
     Mute,
     WifiSwitch,
+    WifiScan, // look for networks again
     Tile(u8),
     WifiMore,
     Net(usize),
@@ -30,37 +52,28 @@ enum Act {
     Settings(&'static str),
     Menu(u8),
     MenuClose(u8), // the × of a closable menu row
+    MenuHead, // the menu's header when the caller gave it an action (#713)
     CalPrev,
     CalNext,
     CalToday,
+    CalDay(i32), // a day of the shown month: the reminders below are for it
+    RemAdd,
+    RemDel(usize), // the picked day's reminder, by row
     Note(u32), // dismiss this notification
     NoteOpen(u32), // read it in full (#339)
     NoteClear,
     App(usize), // index into the filtered list
-    Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
+    PinItem(usize), // top-level Pinned Start App or Pinned Group index
+    PinGroupBackdrop, // dimmed area behind an open Pinned Group card
+    PinGroupCard, // empty area inside an open Pinned Group card
+    PinGroupTitle, // editable group title inside an open Pinned Group card
+    PinGroupMember(usize), // member tile inside an open Pinned Group card
+    Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down, 4 hibernate
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
     Store,      // the mod store banner, always at the top of Start
-}
-
-/// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
-unsafe fn open_store() -> bool {
-    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
-    if h.is_null() {
-        return false;
-    }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard
-    PostMessageW(h, WM_HOTKEY, 3, 0);
-    true
-}
-
-/// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
-pub fn touch_keyboard() {
-    let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
-    let exe = tip.filter(|p| p.is_file()).unwrap_or_else(|| "osk.exe".into());
-    let _ = std::process::Command::new(exe).spawn();
+    Fav(usize), // a favourite of Start's quick access row (macOS style): index into APPS
+    Link(u8),   // a place or a tool at the right of Start (macOS style): index into START_LINKS
 }
 
 struct Net {
@@ -82,319 +95,274 @@ struct Conn {
     phy: &'static str,
 }
 
-fn auth_name(a: i32) -> &'static str {
-    match a {
-        1 => t!("Открытая", "Open", ja: "オープン", pt: "Aberta", zh: "开放"),
-        2 => "WEP",
-        3 => "WPA",
-        4 => "WPA‑Personal",
-        6 => "WPA2",
-        7 => "WPA2‑Personal",
-        8 => "WPA3",
-        9 => "WPA3‑Personal",
-        _ => t!("Защищено", "Secured", ja: "保護あり", pt: "Protegida", zh: "已加密"),
+#[derive(Clone)]
+struct AppEntry {
+    name: String,
+    lower: String,
+    initials: String,
+    path: Vec<u16>,
+    path_str: String,
+    is_store: bool,
+    is_group: bool,
+    loose: bool,
+    group: Option<String>, // the folder row it is listed under: its Start menu folder, or Windows Tools
+}
+
+impl AppEntry {
+    fn new(name: String, path: Vec<u16>, loose: bool) -> Self {
+        let lower = name.to_lowercase();
+        let initials: String = lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect();
+        let path_str = wstr(&path);
+        let is_store = path_str.starts_with("shell:");
+        let is_group = path_str.starts_with(GROUP);
+        let group = group_of(&path_str).map(str::to_string);
+        Self { name, lower, initials, path, path_str, is_store, is_group, loose, group }
     }
 }
 
-fn phy_name(t: i32) -> &'static str {
-    match t {
-        7 => "Wi‑Fi 4",
-        8 => "Wi‑Fi 5",
-        10 => "Wi‑Fi 6",
-        11 => "Wi‑Fi 7",
-        4..=6 => "802.11a/b/g",
-        _ => "Wi‑Fi",
-    }
-}
-
-static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
-pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
-static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
+static APPS: Mutex<Vec<AppEntry>> = Mutex::new(Vec::new()); // Start menu shortcuts + precomputed search keys
+static APPS_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_APPS_LOAD: AtomicU64 = AtomicU64::new(0);
+static APPS_LOADING: AtomicBool = AtomicBool::new(false);
+static START_HW: AtomicIsize = AtomicIsize::new(0); // current open Start HWND for background worker notifications
+pub static PREVIEW: AtomicBool = AtomicBool::new(false); // `--preview`: stays open without focus
+const READS_READY: u32 = WM_APP + 1;
+const WIFI_CHANGED: u32 = WM_APP + 2;
+const BRIGHTNESS_CHANGED: u32 = WM_APP + 3;
+const RADIOS_CHANGED: u32 = WM_APP + 4;
+static READ_TARGET: AtomicIsize = AtomicIsize::new(0);
+/// The names apps go by in the Start menu, once load_apps has read it: by exe path and by store app id (both lower case).
+pub(crate) static APP_NAMES: Mutex<Option<(std::collections::HashMap<String, String>, std::collections::HashMap<String, String>)>> = Mutex::new(None);
+/// Shortcuts already opened for APP_NAMES: (target exe, has arguments), by .lnk path.
+static LNK_SEEN: Mutex<Option<std::collections::HashMap<Vec<u16>, (String, bool)>>> = Mutex::new(None);
 const ROWS: usize = 10;
-/// The app list starts under the store banner, or in its place (#352).
-fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
+const WM_APP_ICON: u32 = WM_APP + 20;
+const ICON_TIMER: usize = 7; // icons that finished loading are shown together, not with a repaint each
+const WM_APP_APPS: u32 = WM_APP + 21;
+const ICON_CACHE_CAP: usize = 1024; // every Start entry is pre-warmed now: the cache must hold the whole list
+
+struct IconQueue {
+    fifo: VecDeque<(Vec<u16>, i32)>,
+    queued: HashSet<Vec<u16>>,
+}
+
+static ICON_WORK: OnceLock<(Mutex<IconQueue>, Condvar)> = OnceLock::new();
+static ICON_DONE: Mutex<Vec<(Vec<u16>, isize)>> = Mutex::new(Vec::new());
+
 /// Start's height below its app list: the gap and the power buttons.
 const START_FOOT: i32 = 112;
-/// Start's height in logical px: 640, less when that does not fit next to the bar. On 1600x1200 at 175 % (or a bigger
-/// scale) the panel began above the top of the screen and the search field was gone (#474). Never under three rows.
-fn start_h() -> i32 {
-    let room = (unsafe { pop_room() } as f32 / SCALE.get()) as i32;
-    room.min(640).max(list_y() + 40 * 3 + START_FOOT)
-}
-/// App rows that fit in Start.
-fn start_rows() -> usize {
-    rows_in(start_h(), list_y())
-}
-fn rows_in(h: i32, top: i32) -> usize {
-    ((h - top - START_FOOT) / 40).clamp(0, ROWS as i32) as usize
-}
+const GRID_COLS: usize = 6;
+const GRID_H: i32 = 82;
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
     static DEACT: Cell<(Option<Kind>, u64)> = const { Cell::new((None, 0)) }; // panel closed by losing focus, and when
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
+    static SELDAY: Cell<(i32, i32, i32)> = const { Cell::new((0, 0, 0)) }; // the day clicked in the month; 0 = today
+    static REM_TEXT: RefCell<String> = const { RefCell::new(String::new()) }; // the reminder being typed
+    static REM_PAST: Cell<bool> = const { Cell::new(false) }; // the last Add was refused: that time has passed
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
     static CONN: RefCell<Option<Conn>> = const { RefCell::new(None) };
+    static NO_ACCESS: Cell<bool> = const { Cell::new(false) };
+    static NET_READY: Cell<bool> = const { Cell::new(false) };
+    static BRIGHT: Cell<i32> = const { Cell::new(-1) }; // -1 = no controllable display
     static PASS: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
     static NOTE: RefCell<String> = const { RefCell::new(String::new()) };
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static QUERY_GEN: Cell<u64> = const { Cell::new(0) };
+    static PINNED_GEN: Cell<u64> = const { Cell::new(0) };
+    static OPEN_GROUP_GEN: Cell<u64> = const { Cell::new(0) };
+    static FILTER_CACHE: RefCell<Option<((u64, u64, u64, u64, u64), Vec<usize>, Seg)>> = const { RefCell::new(None) };
+    static SEG: Cell<Seg> = const { Cell::new(Seg { at: 0, n: 0, new: 0 }) }; // the recent apps in the list as it is shown
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
+    static ICON_RETRY: RefCell<HashSet<Vec<u16>>> = RefCell::new(HashSet::new()); // paths whose icon failed once: retried once
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
+    static FIN_TOP: Cell<bool> = const { Cell::new(false) }; // fixed top rather than fixed bottom on resize
+    static ICON_WAIT: Cell<bool> = const { Cell::new(false) }; // ICON_TIMER runs on the open panel
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
+    static READ_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static SCAN_NETWORKS: Cell<bool> = const { Cell::new(false) };
+    static SCAN_SPIN: Cell<u64> = const { Cell::new(0) }; // when the refresh button was pressed
+    static NET_READ: RefCell<ReadSlot<NetworkSnapshot>> = const { RefCell::new(ReadSlot::new()) };
+    static QUICK_READ: RefCell<ReadSlot<QuickState>> = const { RefCell::new(ReadSlot::new()) };
+    static BRIGHT_READ: RefCell<ReadSlot<i32>> = const { RefCell::new(ReadSlot::new()) };
+    static QUICK_CACHE: Cell<QuickState> = const { Cell::new(QuickState { access: false, saver: false, night_light: None }) };
 }
 
-/// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
-fn month_name(m: i32) -> &'static str {
-    [
-        t!("Январь", "January", ja: "1月", pt: "Janeiro", zh: "1月"),
-        t!("Февраль", "February", ja: "2月", pt: "Fevereiro", zh: "2月"),
-        t!("Март", "March", ja: "3月", pt: "Março", zh: "3月"),
-        t!("Апрель", "April", ja: "4月", pt: "Abril", zh: "4月"),
-        t!("Май", "May", ja: "5月", pt: "Maio", zh: "5月"),
-        t!("Июнь", "June", ja: "6月", pt: "Junho", zh: "6月"),
-        t!("Июль", "July", ja: "7月", pt: "Julho", zh: "7月"),
-        t!("Август", "August", ja: "8月", pt: "Agosto", zh: "8月"),
-        t!("Сентябрь", "September", ja: "9月", pt: "Setembro", zh: "9月"),
-        t!("Октябрь", "October", ja: "10月", pt: "Outubro", zh: "10月"),
-        t!("Ноябрь", "November", ja: "11月", pt: "Novembro", zh: "11月"),
-        t!("Декабрь", "December", ja: "12月", pt: "Dezembro", zh: "12月"),
-    ][(m.clamp(1, 12) - 1) as usize]
+/// One in-flight query per data source. Opening again or polling while it runs coalesces
+/// into one pending read; the UI alone applies replies.
+struct ReadSlot<T> {
+    requested: bool,
+    revision: u64,
+    job: Option<ReadJob<T>>,
 }
 
-/// The calendar header: "Сентябрь 2026", "2026年9月".
-fn month_title(y: i32, m: i32) -> String {
-    match winrust_common::lang!() {
-        winrust_common::Lang::Ja | winrust_common::Lang::Zh => format!("{y}年{m}月"),
-        _ => format!("{} {y}", month_name(m)),
+struct ReadJob<T> {
+    generation: u64,
+    revision: u64,
+    rx: mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> ReadSlot<T> {
+    const fn new() -> Self {
+        Self { requested: false, revision: 0, job: None }
+    }
+
+    fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    fn take(&mut self, generation: u64) -> Option<T> {
+        let job = self.job.as_ref()?;
+        let reply = job.rx.try_recv();
+        if matches!(reply, Err(mpsc::TryRecvError::Empty)) {
+            return None;
+        }
+        let current = job.generation == generation && job.revision == self.revision;
+        self.job = None;
+        if current { reply.ok() } else { None }
+    }
+
+    fn start(&mut self, generation: u64, read: impl FnOnce() -> T + Send + 'static) -> bool {
+        if self.job.is_some() || !self.requested {
+            return false;
+        }
+        self.requested = false;
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(ReadJob { generation, revision: self.revision, rx });
+        thread::spawn(move || {
+            if tx.send(read()).is_ok() {
+                wake_reads(READS_READY);
+            }
+        });
+        true
     }
 }
 
-/// Weekday initials of the calendar's first row, Monday first.
-fn weekday_initials() -> [&'static str; 7] {
-    [
-        t!("Пн", "Mo", ja: "月", pt: "seg", zh: "一"),
-        t!("Вт", "Tu", ja: "火", pt: "ter", zh: "二"),
-        t!("Ср", "We", ja: "水", pt: "qua", zh: "三"),
-        t!("Чт", "Th", ja: "木", pt: "qui", zh: "四"),
-        t!("Пт", "Fr", ja: "金", pt: "sex", zh: "五"),
-        t!("Сб", "Sa", ja: "土", pt: "sáb", zh: "六"),
-        t!("Вс", "Su", ja: "日", pt: "dom", zh: "日"),
-    ]
+fn wake_reads(msg: u32) {
+    let hw = READ_TARGET.load(Relaxed) as HWND;
+    if !hw.is_null() {
+        unsafe { PostMessageW(hw, msg, 0, 0); }
+    }
+}
+
+fn quick_changed() {
+    QUICK_READ.with_borrow_mut(|slot| {
+        slot.invalidate();
+        slot.requested = true;
+    });
+    wake_reads(READS_READY);
+}
+
+fn networks_changed() {
+    NET_READ.with_borrow_mut(|slot| {
+        slot.invalidate();
+        slot.requested = true;
+    });
+    wake_reads(READS_READY);
+}
+
+/// A radio operation has finished. Ask the current panel for a fresh list, never publish old data.
+pub(crate) fn wifi_changed() { wake_reads(WIFI_CHANGED); }
+
+/// Radio presence or state finished refreshing in `quick`: resize and repaint Quick Settings if open.
+pub(crate) fn radios_changed() { wake_reads(RADIOS_CHANGED); }
+
+unsafe fn deliver_reads(hw: HWND, k: Kind) {
+    let generation = READ_GENERATION.get();
+    let quick = QUICK_READ.with_borrow_mut(|slot| slot.take(generation));
+    let network = NET_READ.with_borrow_mut(|slot| slot.take(generation));
+    let bright = BRIGHT_READ.with_borrow_mut(|slot| slot.take(generation));
+    let mut redraw = false;
+    if k == Kind::Quick {
+        if let Some(s) = quick {
+            QUICK_CACHE.set(s);
+            redraw = true;
+        }
+        if let Some(v) = bright.filter(|_| DRAG.get() != 2) {
+            BRIGHT.set(v);
+            redraw = true;
+        }
+    }
+    if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
+        if let Some(n) = network {
+            apply_networks(n);
+            redraw = true;
+        }
+    }
+    if redraw {
+        resize_state_panel(hw, k);
+        InvalidateRect(hw, null(), 0);
+    }
+
+    if k == Kind::Quick {
+        QUICK_READ.with_borrow_mut(|slot| slot.start(generation, QuickState::read));
+        if DRAG.get() != 2 {
+            BRIGHT_READ.with_borrow_mut(|slot| slot.start(generation, read_brightness));
+        }
+    }
+    if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
+        let scan = SCAN_NETWORKS.get();
+        if NET_READ.with_borrow_mut(|slot| slot.start(generation, move || unsafe { read_nets(scan) })) {
+            SCAN_NETWORKS.set(false);
+        }
+    }
 }
 
 // ---------- data ----------
 
-/// Background: collects the Start menu shortcuts once.
-pub fn load_apps() {
-    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() && depth < 4 {
-                walk(&p, depth + 1, out);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
-                let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-                if !name.to_lowercase().contains("uninstall") {
-                    out.push((name, wide(&p.to_string_lossy())));
-                }
-            }
-        }
-    }
-    let mut v = Vec::new();
-    for (var, sub) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
-        if let Some(b) = std::env::var_os(var) {
-            walk(&PathBuf::from(b).join(sub), 0, &mut v);
-        }
-    }
-    // Store apps (Settings, Calculator, Terminal, Photos...) have no .lnk: the shell's Apps folder lists them
-    let have: std::collections::HashSet<String> = v.iter().map(|a| a.0.to_lowercase()).collect();
-    for (name, id) in apps_folder() {
-        let ok = id.contains('!') || id.to_lowercase().ends_with(".exe") || id.starts_with("Microsoft.Windows."); // apps, not docs / web links
-        if ok && !have.contains(&name.to_lowercase()) && !name.to_lowercase().contains("uninstall") {
-            v.push((name, wide(&format!(r"shell:AppsFolder\{id}"))));
-        }
-    }
-    // the classic panels Windows' own search finds and neither list above has (#307)
-    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    for (name, file) in [
-        (t!("Программы и компоненты", "Programs and Features", ja: "プログラムと機能", pt: "Programas e Recursos", zh: "程序和功能"), "appwiz.cpl"),
-        (t!("Диспетчер устройств", "Device Manager", ja: "デバイス マネージャー", pt: "Gerenciador de Dispositivos", zh: "设备管理器"), "devmgmt.msc"),
-        (t!("Управление дисками", "Disk Management", ja: "ディスクの管理", pt: "Gerenciamento de Disco", zh: "磁盘管理"), "diskmgmt.msc"),
-        (t!("Сетевые подключения", "Network Connections", ja: "ネットワーク接続", pt: "Conexões de Rede", zh: "网络连接"), "ncpa.cpl"),
-        (t!("Свойства системы", "System Properties", ja: "システムのプロパティ", pt: "Propriedades do Sistema", zh: "系统属性"), "sysdm.cpl"),
-    ] {
-        v.push((name.to_string(), wide(&format!(r"{sys}\System32\{file}"))));
-    }
-    v.sort_by_key(|a| a.0.to_lowercase());
-    v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
-    // a row for every Start menu folder with several apps in it (#273): "group:<folder>" opens and closes it
-    let mut count = std::collections::BTreeMap::<String, u32>::new();
-    v.iter().filter_map(|a| group_of(&wstr(&a.1)).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
-    v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id) }));
-    v.sort_by_key(|a| a.0.to_lowercase());
-    *APPS.lock().unwrap() = v;
-}
-
 const GROUP: &str = "group:";
 static OPEN_GROUP: Mutex<String> = Mutex::new(String::new());
 
-/// The Start menu folder a shortcut sits in (the first one below "Programs").
-fn group_of(path: &str) -> Option<&str> {
-    path.split_once(r"\Start Menu\Programs\")?.1.split_once('\\').map(|p| p.0)
-}
-
-/// The list with nothing typed: `first` (the pinned apps), then loose apps and folders A to Z; the open folder's apps under it.
-fn grouped(paths: &[String], first: Vec<usize>, open: &str) -> Vec<usize> {
-    let has_row = |g: &str| paths.iter().any(|p| p.strip_prefix(GROUP) == Some(g));
-    let mut v = first;
-    let pinned = v.len();
-    for i in 0..paths.len() {
-        if v[..pinned].contains(&i) || group_of(&paths[i]).is_some_and(has_row) {
-            continue;
-        }
-        v.push(i);
-        if let Some(g) = paths[i].strip_prefix(GROUP).filter(|g| *g == open) {
-            let own: Vec<usize> = (0..paths.len()).filter(|&k| group_of(&paths[k]) == Some(g) && !v[..pinned].contains(&k)).collect();
-            v.extend(own);
-        }
-    }
-    v
-}
-
-/// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
-pub fn apps_folder() -> Vec<(String, String)> {
-    use windows::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING},
-    };
-    let mut out = vec![];
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // this runs on its own thread
-        let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return out };
-        let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
-        loop {
-            let mut items = [None];
-            let mut got = 0u32;
-            if en.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
-                break;
-            }
-            let Some(it) = items[0].take() else { break };
-            let name = |k: SIGDN| {
-                it.GetDisplayName(k).ok().map(|p| {
-                    let s = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    s
-                })
-            };
-            if let (Some(n), Some(id)) = (name(SIGDN_NORMALDISPLAY), name(SIGDN_PARENTRELATIVEPARSING)) {
-                out.push((n, id));
-            }
-        }
-    }
-    out
-}
-
-const EN_KEYS: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
-const RU_KEYS: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+const EN_CHARS: [char; 33] = [
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '`',
+];
+const RU_CHARS: [char; 33] = [
+    'й', 'ц', 'у', 'к', 'е', 'н', 'г', 'ш', 'щ', 'з', 'х', 'ъ', 'ф', 'ы', 'в', 'а', 'п', 'р', 'о', 'л', 'д', 'ж', 'э', 'я', 'ч', 'с', 'м', 'и', 'т', 'ь', 'б', 'ю', 'ё',
+];
 
 /// The same keys typed in the other layout: "сркщьу" -> "chrome", "ntktuhfv" -> "телеграм".
 fn flip_layout(q: &str) -> String {
-    let (en, ru): (Vec<char>, Vec<char>) = (EN_KEYS.chars().collect(), RU_KEYS.chars().collect());
-    q.chars().map(|c| en.iter().position(|&x| x == c).map(|i| ru[i]).or_else(|| ru.iter().position(|&x| x == c).map(|i| en[i])).unwrap_or(c)).collect()
-}
-
-/// How well an app name matches the query (both lower-case): 0 the name starts with it, 1 a word does, 2 the word
-/// initials do ("vsc" = Visual Studio Code), 3 it is somewhere inside; None = no match.
-fn score(name: &str, q: &str) -> Option<u8> {
-    if q.is_empty() {
-        return None;
-    }
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if name.starts_with(q) {
-        Some(0)
-    } else if words.iter().any(|w| w.starts_with(q)) {
-        Some(1)
-    } else if q.chars().count() >= 2 && initials.starts_with(q) {
-        Some(2)
-    } else if name.contains(q) {
-        Some(3)
-    } else {
-        None
-    }
+    q.chars()
+        .map(|c| EN_CHARS.iter().position(|&x| x == c).map(|i| RU_CHARS[i]).or_else(|| RU_CHARS.iter().position(|&x| x == c).map(|i| EN_CHARS[i])).unwrap_or(c))
+        .collect()
 }
 
 // ---------- apps pinned to the Start panel (empty at first; added from right-click menus) ----------
 
-static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
-
-fn pin_file() -> PathBuf {
-    appdata_file("topbar-start.txt")
-}
-
-fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-}
+static PIN_LAYOUT: Mutex<crate::start_pins::PinLayout> = Mutex::new(crate::start_pins::PinLayout { items: Vec::new() });
 
 fn wstr(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
-}
-
-pub fn start_pinned(path: &str) -> bool {
-    PINNED.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(path))
-}
-
-/// Files dropped on the open Start panel are added to it; the panel stays open and the new row pulses.
-unsafe fn on_files(hw: HWND, hd: HDROP) {
-    let n = DragQueryFileW(hd, u32::MAX, null_mut(), 0);
-    let mut added = vec![];
-    for i in 0..n {
-        let len = DragQueryFileW(hd, i, null_mut(), 0) as usize;
-        let mut b = vec![0u16; len + 1];
-        DragQueryFileW(hd, i, b.as_mut_ptr(), b.len() as u32);
-        let path = String::from_utf16_lossy(&b[..len]);
-        if start_pin(&path) {
-            added.push(std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().to_string());
-        }
-    }
-    DragFinish(hd);
-    note(&match added.len() {
-        0 => t!("Уже в Пуске", "Already in Start", ja: "すでにスタートにあります", pt: "Já está no Iniciar", zh: "已在开始菜单中").to_string(),
-        1 => format!("Added to Start: {}", added[0]),
-        n => format!("Added {n} items to Start"),
-    });
-    KillTimer(hw, 6);
-    InvalidateRect(hw, null(), 0);
-    force_fg(hw); // active again, so a later click elsewhere closes it as usual
-}
-
-/// Adds the app to the Start panel unless it is already there (a drop on the Start button). true = it was added.
-pub fn start_pin(path: &str) -> bool {
-    if start_pinned(path) {
-        return false;
-    }
-    start_toggle(path);
-    JUST.set((path.to_string(), unsafe { now_ms() }));
-    true
 }
 
 pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
+pub fn has_text_input() -> bool {
+    matches!(FLY.get(), Some(Kind::Start)) || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
+}
+
 pub fn any_open() -> bool {
     FLY.get().is_some()
+}
+
+pub(super) unsafe fn invalidate() {
+    let h = FH.get();
+    if !h.is_null() { InvalidateRect(h, null(), 0); }
 }
 
 /// Short status line shown at the bottom of the open panel (Start: "Added to Start: ...").
@@ -402,346 +370,27 @@ pub fn note(s: &str) {
     NOTE.set(s.to_string());
 }
 
-/// Adds the app to the Start panel, or removes it when it is already there.
-pub fn start_toggle(path: &str) {
-    let mut p = PINNED.lock().unwrap();
-    match p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
-        Some(i) => drop(p.remove(i)),
-        None => p.push(path.to_string()),
-    }
-    let _ = std::fs::write(pin_file(), p.join("\n"));
-}
+static EXE_GEN: AtomicU64 = AtomicU64::new(0);
+static LOOSE_WORK: OnceLock<(Mutex<Option<(u64, String, isize)>>, Condvar)> = OnceLock::new();
 
-static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
-/// and adds them to the app list, where the normal ranking picks them up. Debounced; the panel repaints when they arrive.
-fn find_loose_exes(hw: HWND) {
-    let q = QUERY.with_borrow(|q| q.trim().to_string());
-    let gen_ = EXE_GEN.fetch_add(1, Relaxed) + 1;
-    let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
-    if q.chars().count() < 2 || !rs.is_file() {
-        return;
-    }
-    let hw = hw as isize;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if EXE_GEN.load(Relaxed) != gen_ {
-            return; // typed on: a newer search is coming
-        }
-        // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
-        let found = winrust_common::search::ask_all(&q);
-        let mut apps = APPS.lock().unwrap();
-        let mut added = false;
-        for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
-            let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
-                continue;
-            }
-            let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
-        }
-        drop(apps);
-        if added {
-            unsafe { InvalidateRect(hw as HWND, null(), 0) };
-        }
-    });
-}
-
-fn filtered() -> Vec<usize> {
-    let q = QUERY.with_borrow(|q| q.to_lowercase());
-    let mut apps = APPS.lock().unwrap();
-    if q.is_empty() {
-        let pinned = PINNED.lock().unwrap();
-        // nothing pinned yet: every app, like Windows' "All apps" (an empty Start read as "no apps found", #72)
-        // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
-        // rest, so one pinned app does not hide all the others (#273)
-        let v: Vec<usize> = pinned
-            .iter()
-            .map(|p| {
-                let w = wide(p);
-                apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
-                    let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
-                    apps.push((name, w));
-                    apps.len() - 1
-                })
-            })
-            .collect();
-        let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
-        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap());
-    }
-    // typed in the wrong layout: those matches come after the direct ones
-    let fq = flip_layout(&q);
-    let mut v: Vec<(u8, u32, usize)> = apps
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
-        .filter_map(|(i, a)| {
-            let n = a.0.to_lowercase();
-            let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
-            Some((s, u32::MAX - uses(&n), i))
-        })
-        .collect();
-    v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-    v.into_iter().map(|x| x.2).collect()
-}
-
-/// The built-in panel through the video driver (`\\.\LCD`, what Windows' own slider talks to): needs no admin rights and no
-/// PowerShell. IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS 0x230498 answers (policy, AC %, DC %); IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS
-/// 0x23049C takes the same three bytes (policy 3: both). No panel (a desktop PC) = the open fails.
-fn lcd_io(code: u32, input: Option<[u8; 3]>) -> Option<[u8; 3]> {
-    use windows_sys::Win32::{
-        Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
-        System::IO::DeviceIoControl,
-    };
-    unsafe {
-        let h = CreateFileW(wide(r"\\.\LCD").as_ptr(), 0xC000_0000, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
-        if h == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let (mut out, mut n) = ([0u8; 3], 0u32);
-        let ok = match input {
-            Some(i) => DeviceIoControl(h, code, i.as_ptr().cast(), 3, null_mut(), 0, &mut n, null_mut()),
-            None => DeviceIoControl(h, code, null(), 0, out.as_mut_ptr().cast(), 3, &mut n, null_mut()),
-        } != 0;
-        CloseHandle(h);
-        ok.then_some(out)
-    }
-}
-
-fn read_brightness() {
-    std::thread::spawn(|| {
-        let ac = unsafe {
-            let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
-            windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
-        };
-        let v = lcd_io(0x23_0498, None).map(|b| if ac { b[1] } else { b[2] } as i32).filter(|v| *v <= 100).or_else(|| {
-            // no answer from the driver: WMI (some panels only show up there)
-            crate::wmi::int(r"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness", "CurrentBrightness")
-        });
-        BRIGHT.store(v.unwrap_or(-1), Relaxed);
-    });
-}
-
-fn set_brightness(v: i32) {
-    std::thread::spawn(move || {
-        let b = v.clamp(0, 100) as u8;
-        if lcd_io(0x23_049C, Some([3, b, b])).is_none() {
-            crate::wmi::set_brightness(b);
-        }
-    });
-}
-
-/// Runs `f` for every Wi-Fi adapter with one open WLAN handle.
-unsafe fn for_each_wlan(mut f: impl FnMut(HANDLE, &windows_sys::core::GUID)) {
-    let (mut h, mut ver) = (null_mut(), 0u32);
-    if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-        return;
-    }
-    let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-    if WlanEnumInterfaces(h, null(), &mut list) == 0 {
-        let l = &*list;
-        for i in 0..l.dwNumberOfItems as usize {
-            f(h, &(*l.InterfaceInfo.as_ptr().add(i)).InterfaceGuid);
-        }
-        WlanFreeMemory(list as *const _);
-    }
-    WlanCloseHandle(h, null());
-}
-
-/// Runs `f` with an open WLAN handle for the adapter `g`.
-unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &windows_sys::core::GUID) -> T) -> Option<T> {
-    let (mut h, mut ver) = (null_mut(), 0u32);
-    if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-        return None;
-    }
-    let r = f(h, g);
-    WlanCloseHandle(h, null());
-    Some(r)
-}
-
-/// The visible networks and the current connection of one adapter.
-/// Windows 11 24H2 hides the networks around while location access is off for desktop apps (#279).
-static NO_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
-    {
-        let mut out: Vec<Net> = Vec::new();
-        let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        let err = WlanGetAvailableNetworkList(h, g, 0, null(), &mut list);
-        NO_ACCESS.store(err == ERROR_ACCESS_DENIED, Relaxed);
-        if err == 0 {
-            let l = &*list;
-            for i in 0..l.dwNumberOfItems as usize {
-                let n = &*l.Network.as_ptr().add(i);
-                let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..n.dot11Ssid.uSSIDLength as usize]).to_string();
-                if ssid.is_empty() {
-                    continue;
-                }
-                let pn = String::from_utf16_lossy(&n.strProfileName[..n.strProfileName.iter().position(|&c| c == 0).unwrap_or(0)]);
-                let net = Net { ssid, q: n.wlanSignalQuality as i32, secure: n.bSecurityEnabled != 0, profile: (n.dwFlags & 2 != 0 && !pn.is_empty()).then_some(pn), connected: n.dwFlags & 1 != 0, auth: n.dot11DefaultAuthAlgorithm as i32, g: *g };
-                match out.iter_mut().find(|o| o.ssid == net.ssid) {
-                    Some(o) if o.q < net.q => *o = net,
-                    Some(_) => {}
-                    None => out.push(net),
-                }
-            }
-            WlanFreeMemory(list as *const _);
-        }
-        out.sort_by_key(|n| (!n.connected, -n.q));
-        let (mut size, mut data) = (0u32, null_mut());
-        let conn = (WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0).then(|| {
-            let at = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-            let a = &at.wlanAssociationAttributes;
-            let ssid = String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..a.dot11Ssid.uSSIDLength as usize]).to_string();
-            let c = Conn { ssid, auth: at.wlanSecurityAttributes.dot11AuthAlgorithm as i32, q: a.wlanSignalQuality as i32, rx: a.ulRxRate / 1000, tx: a.ulTxRate / 1000, phy: phy_name(a.dot11PhyType as i32) };
-            WlanFreeMemory(data);
-            c
-        });
-        // the network we are on can be missing from the scan list (hidden / not rescanned yet): show it anyway
-        if let Some(c) = &conn {
-            match out.iter().position(|n| n.ssid == c.ssid) {
-                Some(i) => {
-                    out[i].connected = true;
-                    out.swap(0, i);
-                }
-                None => out.insert(0, Net { ssid: c.ssid.clone(), q: c.q, secure: c.auth != 1, profile: Some(c.ssid.clone()), connected: true, auth: c.auth, g: *g }),
-            }
-        }
-        (out, conn)
-    }
-}
-
-unsafe fn read_nets() {
-    let mut nets: Vec<Net> = vec![];
-    let mut conn: Option<Conn> = None;
-    for_each_wlan(|h, g| {
-        let (o, c) = read_one(h, g);
-        for n in o {
-            // one entry per network: the adapter that is connected to it, else the one with the better signal
-            match nets.iter_mut().find(|x| x.ssid == n.ssid) {
-                Some(x) if (n.connected && !x.connected) || (!x.connected && x.q < n.q) => *x = n,
-                Some(_) => {}
-                None => nets.push(n),
-            }
-        }
-        if conn.is_none() {
-            conn = c;
-        }
-    });
-    nets.sort_by_key(|n| (!n.connected, -n.q));
-    nets.truncate(7);
-    NETS.set(nets);
-    CONN.set(conn);
-    // the joining animation ends when the network shows up as connected, or gives up after 25 s
-    let on = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
-    if let Some((ssid, t0)) = CONNECTING.with_borrow(|c| c.clone()) {
-        if on.as_deref() == Some(ssid.as_str()) {
-            CONNECTING.set(None);
-            NOTE.set(String::new());
-        } else if now_ms().saturating_sub(t0) > 25_000 {
-            CONNECTING.set(None);
-            NOTE.set(tf!("Не удалось подключиться к «{ssid}»", "Could not connect to “{ssid}”", ja: "「{ssid}」に接続できませんでした", pt: "Não foi possível conectar a “{ssid}”", zh: "无法连接到“{ssid}”"));
-        }
-    }
-}
-
-unsafe fn start_connecting(ssid: &str) {
-    CONNECTING.set(Some((ssid.to_string(), now_ms())));
-    NOTE.set(String::new());
-}
-
-/// Deletes the saved profile of `ssid` (Windows drops the connection if it is the current one).
-unsafe fn forget(ssid: &str) {
-    let Some(p) = NETS.with_borrow(|n| n.iter().find(|n| n.ssid == ssid).and_then(|n| n.profile.clone())) else { return };
-    let w = wide(&p);
-    let mut ok = false;
-    for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
-    NOTE.set(if ok { tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”") } else { tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”") });
-    read_nets();
-}
-
-unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
-    let p = wide(profile);
-    with_iface(g, |h, g| {
-        let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: p.as_ptr(), pDot11Ssid: null_mut(), pDesiredBssidList: null_mut(), dot11BssType: dot11_BSS_type_any, dwFlags: 0 };
-        WlanConnect(h, g, &params, null());
-    });
-}
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// Saves a profile for a new network and connects. shortcut: only open and WPA/WPA2/WPA3 personal (password) networks; enterprise ones go to Windows settings.
-unsafe fn wifi_join(n: &Net, pass: &str) {
-    let (auth, key) = match n.auth {
-        1 => ("open", String::new()),
-        4 => ("WPAPSK", pass.into()),
-        7 => ("WPA2PSK", pass.into()),
-        _ => ("WPA3SAE", pass.into()),
-    };
-    let sec = if auth == "open" {
-        "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
-    } else {
-        format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
-    };
-    let name = esc(&n.ssid);
-    let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
-    let x = wide(&xml);
-    let mut reason = 0u32;
-    let ok = with_iface(&n.g, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
-    if ok {
-        wifi_connect(&n.ssid, &n.g);
-        start_connecting(&n.ssid);
-    } else {
-        NOTE.set(t!("Не удалось сохранить сеть (неверный формат пароля?)", "Could not save the network (wrong password format?)", ja: "ネットワークを保存できませんでした (パスワードの形式が違いませんか?)", pt: "Não foi possível salvar a rede (formato de senha errado?)", zh: "无法保存网络（密码格式有误？）").into());
-    }
+struct NetworkSnapshot {
+    nets: Vec<Net>,
+    conn: Option<Conn>,
+    denied: bool,
 }
 
 // ---------- geometry ----------
 
 const CAL_H: i32 = 340; // the month
+const REM_ROWS: usize = 3; // the reminders of the picked day that fit under the month
+const REM_H: i32 = 76 + 30 * REM_ROWS as i32 + 8; // the reminders: title, input, rows
+const NOTE_Y: i32 = CAL_H + REM_H; // the notifications start below the reminders
 const NOTES_H: i32 = 40 + 56 * crate::notif::ROWS as i32 + 8; // the notifications below it (#126)
-
-/// The dismiss button of notification row `i`.
-fn note_x(w: i32, i: i32) -> RECT {
-    r(w - 48, CAL_H + 48 + 56 * i, w - 20, CAL_H + 76 + 56 * i)
-}
-
-fn size(k: Kind) -> (i32, i32) {
-    match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
-        Kind::Cal => (330, CAL_H + NOTES_H),
-        Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, start_h()),
-        Kind::Menu => (MW, menu_rows().1),
-    }
-}
 
 /// Wi-Fi panel rows in logical px: (top, bottom) per network (the connected one is a taller card),
 /// y of the "Other networks" label, and the panel height.
-fn wifi_rows() -> (Vec<(i32, i32)>, Option<i32>, i32) {
-    NETS.with_borrow(|n| {
-        let (mut y, mut rows, mut label) = (64, vec![], None);
-        for net in n.iter() {
-            if net.connected {
-                rows.push((y, y + 60));
-                y += 74;
-            } else {
-                if label.is_none() {
-                    label = Some(y);
-                    y += 26;
-                }
-                rows.push((y, y + 46));
-                y += 46;
-            }
-        }
-        (rows, label, y + if n.is_empty() { 70 } else { 10 } + 44)
-    })
-}
+/// How long the refresh arrow turns: a scan has reported its networks by then.
+const SCAN_MS: u64 = 4000;
 
 /// Quick settings: how many slider rows (volume, plus brightness on a laptop).
 const TILES: u8 = 9; // a 3x3 grid
@@ -755,196 +404,78 @@ thread_local! {
     static TILE_T: Cell<u64> = const { Cell::new(0) }; // when they were last drawn
 }
 
-fn order_file() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\tiles.txt")
-}
+// One quick-settings tile: 104 x 84, and the 8 px gap between tiles.
+const TILE_W: i32 = 104;
+const TILE_H: i32 = 84;
+const TILE_DX: i32 = TILE_W + 8;
+const TILE_DY: i32 = TILE_H + 8;
 
-/// The saved order; unknown and repeated ids are skipped and tiles it does not name follow in their usual order.
-fn parse_order(s: &str) -> [u8; TILES as usize] {
-    let mut v: Vec<u8> = vec![];
-    for id in s.split_whitespace().filter_map(|w| w.parse().ok()).chain(0..TILES) {
-        if id < TILES && !v.contains(&id) {
-            v.push(id);
-        }
-    }
-    std::array::from_fn(|i| v[i])
-}
-
-/// The dragged tile takes the target's place; the ones in between move up.
-fn moved(mut o: [u8; TILES as usize], tile: u8, onto: u8) -> [u8; TILES as usize] {
-    let at = |id: u8| o.iter().position(|&x| x == id);
-    if let (Some(a), Some(b)) = (at(tile), at(onto)) {
-        if a < b { o[a..=b].rotate_left(1) } else { o[b..=a].rotate_right(1) }
-    }
-    o
-}
-
-fn order() -> [u8; TILES as usize] {
-    ORDER.get().unwrap_or_else(|| {
-        let o = parse_order(&std::fs::read_to_string(order_file()).unwrap_or_default());
-        ORDER.set(Some(o));
-        o
-    })
-}
-
-fn set_order(o: [u8; TILES as usize]) {
-    ORDER.set(Some(o));
-    let f = order_file();
-    let _ = f.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(f, o.map(|i| i.to_string()).join(" "));
-}
-
-/// Top left of grid place `p`, in unscaled pixels.
-fn slot(p: usize) -> (i32, i32) {
-    (16 + 112 * (p % 3) as i32, 16 + 84 * (p / 3) as i32)
-}
-
-/// Top left of a tile, in unscaled pixels.
-fn tile_at(id: u8) -> (i32, i32) {
-    slot(order().iter().position(|&x| x == id).unwrap_or(0))
-}
-
-/// The tile whose place is under client point `x, y`.
-fn tile_under(x: i32, y: i32) -> Option<u8> {
-    (0..TILES).find(|&i| {
-        let (l, t) = tile_at(i);
-        let rc = r(l, t, l + 104, t + 76);
-        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
-    })
-}
-
-/// The pointer went far enough from where the button went down for a drag, not a click.
-fn dragging(g: (u8, (i32, i32), (i32, i32))) -> bool {
-    let (_, (dx, dy), (x, y)) = g;
-    (x - dx).abs().max((y - dy).abs()) > sc(4)
-}
-
-/// One step of a glide toward `to`: frame-rate independent, about 90% of the way in 160 ms.
-fn glide(from: f32, to: f32, dt: f32) -> f32 {
-    if dt > 100.0 { to } else { to + (from - to) * (-dt / 70.0).exp() }
-}
-
-/// Where each tile is drawn this frame, unscaled: the dragged one under the pointer, the others gliding to the places
-/// they would take if it were dropped now; after the drop it glides into its new place.
-unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
-    let now = now_ms();
-    let dt = now.saturating_sub(TILE_T.replace(now)) as f32; // a long gap (the panel just opened) snaps them in place
-    let grab = TILE_GRAB.get().filter(|&g| dragging(g));
-    let o = match grab {
-        Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
-        None => order(),
-    };
-    let mut pos = TILE_POS.get();
-    for (id, p) in pos.iter_mut().enumerate() {
-        let to = match grab {
-            Some((t, (dx, dy), (x, y))) if t as usize == id => {
-                let (l, tp) = tile_at(t);
-                let s = sc(100) as f32 / 100.0;
-                (l as f32 + (x - dx) as f32 / s, tp as f32 + (y - dy) as f32 / s)
-            }
-            _ => {
-                let (l, tp) = slot(o.iter().position(|&x| x as usize == id).unwrap_or(0));
-                (l as f32, tp as f32)
-            }
-        };
-        if grab.is_some_and(|g| g.0 as usize == id) {
-            *p = to;
-        } else {
-            *p = (glide(p.0, to.0, dt), glide(p.1, to.1, dt));
-            if (p.0 - to.0).abs() > 0.3 || (p.1 - to.1).abs() > 0.3 {
-                BUSY.set(true);
-            } else {
-                *p = to;
-            }
-        }
-    }
-    TILE_POS.set(pos);
-    pos.map(|(x, y)| (x.round() as i32, y.round() as i32))
-}
-const SL_TOP: i32 = 16 + 84 * 3 + 4; // the sliders' first row, under the tiles
+const SL_PCT_W: i32 = 46; // room at the right end of a slider row for its percentage label
+const OUTPUT_H: i32 = 36;
 const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
-
-/// The player card: under the sliders, above the footer.
-fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 12;
-    r(16, t, w - 16, t + MEDIA_H - 8)
-}
-
-fn sliders() -> i32 {
-    if BRIGHT.load(Relaxed) >= 0 { 2 } else { 1 }
-}
 
 const CTX_W: i32 = 196; // right-click menu width, logical px
 const CTX_ROW: i32 = 34;
-
-/// The right-click menu's items for a network: (label, what it does: 0 connect, 1 disconnect, 2 forget, 3 known networks).
-fn ctx_items(ssid: &str) -> Vec<(&'static str, u8)> {
-    NETS.with_borrow(|n| {
-        let Some(n) = n.iter().find(|n| n.ssid == ssid) else { return vec![] };
-        let mut v = vec![if n.connected { (t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接"), 1) } else { (t!("Подключиться", "Connect", ja: "接続", pt: "Conectar", zh: "连接"), 0) }];
-        if n.profile.is_some() {
-            v.push((t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络"), 2));
-        }
-        v.push((t!("Известные сети…", "Known networks…", ja: "既知のネットワーク…", pt: "Redes conhecidas…", zh: "已知网络…"), 3));
-        v
-    })
-}
-
-fn ctx_rects() -> Vec<(RECT, Act)> {
-    CTX.with_borrow(|c| match c {
-        Some((ssid, x, y, _)) => (0..ctx_items(ssid).len() as i32).map(|j| (RECT { left: x + sc(6), top: y + sc(6 + CTX_ROW * j), right: x + sc(CTX_W - 6), bottom: y + sc(6 + CTX_ROW * (j + 1)) }, Act::Ctx(j as u8))).collect(),
-        None => vec![],
-    })
-}
-
-fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
-    RECT { left: sc(l), top: sc(t), right: sc(rr), bottom: sc(b) }
-}
-
-/// The tile's corner button: Wi-Fi's network list, the settings pages of Bluetooth and the hotspot.
-fn more(tile: u8) -> Option<Act> {
-    match tile {
-        0 => Some(Act::WifiMore),
-        1 => Some(Act::Settings("ms-settings:bluetooth")),
-        6 => Some(Act::Settings("ms-settings:network-mobilehotspot")),
-        _ => None,
-    }
-}
 
 fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
         Kind::Quick => {
-            // a 3x3 grid of tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
+            // 3-column grid of supported tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
             let mut v = vec![];
-            for i in 0..TILES {
-                let (tl, tt) = tile_at(i);
-                v.push((r(tl, tt, tl + 104, tt + 76), Act::Tile(i)));
-                if let Some(a) = more(i) {
-                    v.push((r(tl + 66, tt + 8, tl + 96, tt + 38), a));
+            for i in visible_tiles() {
+                if let Some(rc) = tile_rect(i) {
+                    v.push((rc, Act::Tile(i)));
                 }
+                v.extend(more_rect(i));
             }
             let mc = media_card(w);
+            let glass = crate::mac();
             for j in 0..3u8 {
-                let x = mc.right - sc(16 + 40 * (3 - j as i32));
-                v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
+                let x = mc.right - sc(if glass { 12 } else { 16 } + 40 * (3 - j as i32));
+                let inset = sc(if glass { 12 } else { 10 }); // round buttons on the glass
+                v.push((RECT { left: x, top: mc.top + inset, right: x + sc(36), bottom: mc.bottom - inset }, Act::Media(j)));
             }
-            let mut y = SL_TOP;
-            if BRIGHT.load(Relaxed) >= 0 {
+            let mut y = sl_top();
+            if glass {
+                // a slider is a capsule 30 high from QM + 38 to the right margin; its knob's centre runs from 15 inside
+                // one end to 15 inside the other, and slide() reads a row 8 inside its rectangle: so 7 in at each end
+                let row = |y: i32| r(QM + 38 + 7, y, w - QM - 7, y + 40);
+                if BRIGHT.get() >= 0 {
+                    v.push((row(y), Act::BrightSlide));
+                    y += 44;
+                }
+                v.push((r(QM, y + 4, QM + 32, y + 36), Act::Mute));
+                v.push((row(y), Act::VolSlide));
+                v.push((out_row(w, y + 44), Act::Outputs));
+                v.push((r(w - QM - 36, h - QM - 36, w - QM, h - QM), Act::Settings("ms-settings:")));
+                return v;
+            }
+            let mut y = sl_top();
+            if BRIGHT.get() >= 0 {
                 v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
                 y += 44;
             }
             v.push((r(24, y, 60, y + 40), Act::Mute));
             v.push((r(64, y, w - 24, y + 40), Act::VolSlide));
+            v.push((r(24, y + 44, w - 24, y + 44 + OUTPUT_H), Act::Outputs));
             v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
         Kind::Cal => {
             let mut v = vec![(r(w - 84, 10, w - 52, 42), Act::CalPrev), (r(w - 48, 10, w - 16, 42), Act::CalNext), (r(16, 10, w - 100, 42), Act::CalToday)];
+            let (y, m) = CAL.get();
+            let (first, dim) = cal_grid(y, m);
+            v.extend((1..=dim).map(|d| {
+                let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
+                (r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row), Act::CalDay(d))
+            }));
+            v.push((rem_add(w), Act::RemAdd));
+            v.extend((0..crate::rem::on_day(pick_day()).len().min(REM_ROWS)).map(|i| (rem_del(w, i as i32), Act::RemDel(i))));
             if let Some(list) = crate::notif::LIST.lock().unwrap().as_ref().filter(|l| !l.is_empty()) {
-                v.push((r(w - 110, CAL_H + 6, w - 16, CAL_H + 34), Act::NoteClear));
+                v.push((r(w - 110, NOTE_Y + 6, w - 16, NOTE_Y + 34), Act::NoteClear));
                 v.extend(list.iter().take(crate::notif::ROWS).enumerate().flat_map(|(i, n)| {
-                    let top = CAL_H + 40 + 56 * i as i32;
+                    let top = NOTE_Y + 40 + 56 * i as i32;
                     [(r(14, top, w - 14, top + 50), Act::NoteOpen(n.id)), (note_x(w, i as i32), Act::Note(n.id))]
                 }));
             }
@@ -958,6 +489,9 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((r(w - 12 - 108, t + 14, w - 24, b - 14), Act::NetOff));
             }
             v.push((r(w - 58, 18, w - 16, 42), Act::WifiSwitch));
+            if NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0 {
+                v.push((r(w - 96, 14, w - 64, 46), Act::WifiScan));
+            }
             v.push((r(12, h - 44, w - 84, h - 8), Act::Settings("ms-settings:network-wifi")));
             v.push((r(w - 80, h - 44, w - 12, h - 8), Act::Settings("ms-settings:network-vpn"))); // #340
             v.extend(ctx_rects()); // last: on top of the rows
@@ -965,7 +499,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         }
         Kind::Menu => {
             let rows = menu_rows().0;
-            let mut v: Vec<_> = rows.iter().enumerate().map(|(i, &(t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect();
+            let mut v = Vec::with_capacity(rows.len() + 1);
+            if MHEAD.with_borrow(|h| h.is_some()) && MHEAD_ACT.with_borrow(|a| a.is_some()) {
+                v.push((menu_head_rect(w), Act::MenuHead));
+            }
+            v.extend(rows.iter().enumerate().map(|(i, &(t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))));
             // after the rows: the × wins over the row it sits on
             MITEMS.with_borrow(|m| {
                 let closable = rows.iter().enumerate().filter(|(i, _)| m.get(*i).is_some_and(|it| it.close));
@@ -974,14 +512,66 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Start => {
-            let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..start_rows()).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
-            if crate::opt(crate::Opt::NoStore) == 0 {
+            let mut v = if crate::mac() {
+                let f = filtered();
+                let s = SCROLL.get();
+                (0..start_rows()).filter(|i| s + i < f.len()).map(|i| (app_rect(w, i), Act::App(s + i))).collect()
+            } else {
+                let layout = start_layout(w);
+                let sy = SCROLL_Y.get();
+                let mut nodes_v = Vec::new();
+                for node in &layout.nodes {
+                    match *node {
+                        StartNode::PinTile { idx, left, top, right, bottom } => {
+                            if let Some(rc) = clip_to_vp(start_node_rect(left, top, right, bottom, sy)) {
+                                nodes_v.push((rc, Act::PinItem(idx)));
+                            }
+                        }
+                        StartNode::AppRow { idx, left, top, right, bottom, .. } => {
+                            if let Some(rc) = clip_to_vp(start_node_rect(left, top, right, bottom, sy)) {
+                                nodes_v.push((rc, Act::App(idx)));
+                            }
+                        }
+                        StartNode::SectionHeader { .. } | StartNode::LetterHeader { .. } => {}
+                    }
+                }
+                nodes_v
+            };
+            if store_on() {
                 v.push((r(20, 66, w - 20, 118), Act::Store));
             }
-            v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
+            if crate::mac() {
+                v.push((r(12, h - 54, (w - 16 - power_order().len() as i32 * 44 - 12).min(12 + 220), h - 10), Act::Settings("ms-settings:yourinfo"))); // who is signed in
+            }
+            if links_on() {
+                let top = fav_y() + fav_h() + LINK_PAD;
+                v.extend(links().into_iter().enumerate().map(|(j, i)| (r(w - SIDE_W, top + LINK_H * j as i32, w - 12, top + LINK_H * (j as i32 + 1)), Act::Link(i as u8))));
+            }
+            let pw = power_order();
+            let n = pw.len() as i32;
+            v.extend(pw.iter().enumerate().map(|(i, &p)| (r(w - 16 - n * 44 + 44 * i as i32, h - 52, w - 16 - n * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(p))));
             v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
+            if fav_on() {
+                let tw = (w - 32) / FAV_N as i32;
+                v.extend(favorites().into_iter().enumerate().map(|(j, ai)| {
+                    let (c, top) = ((j % FAV_N) as i32, fav_y() + FAV_ROW * (j / FAV_N) as i32);
+                    (r(16 + tw * c, top + 2, 16 + tw * (c + 1), top + FAV_H - 8), Act::Fav(ai))
+                }));
+            }
+            if !crate::mac() && QUERY.with_borrow(|q| q.is_empty()) {
+                if let Some((og, _, members)) = open_group_snapshot() {
+                    let vis_rows = group_visible_rows(h, members.len());
+                    let card = group_card_rect(w, h, members.len());
+                    v.push((r(0, 0, w, h), Act::PinGroupBackdrop));
+                    v.push((card, Act::PinGroupCard));
+                    v.push((group_title_rect(card), Act::PinGroupTitle));
+                    for j in 0..members.len() {
+                        if let Some(mrc) = group_member_rect(card, j, og.scroll_row, vis_rows) {
+                            v.push((mrc, Act::PinGroupMember(j)));
+                        }
+                    }
+                }
+            }
             v
         }
     }
@@ -1041,9 +631,11 @@ impl MItem {
 }
 
 type Pick = Box<dyn FnOnce(usize)>;
+type Action = Box<dyn FnOnce()>;
 thread_local! {
     static MITEMS: RefCell<Vec<MItem>> = const { RefCell::new(Vec::new()) };
     static MHEAD: RefCell<Option<(HICON, &'static str, String, String)>> = const { RefCell::new(None) }; // icon (or a glyph when null), title, subtitle
+    static MHEAD_ACT: RefCell<Option<Action>> = const { RefCell::new(None) }; // runs when the menu's header is clicked (#713)
     static MPICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
     static MCLOSE: RefCell<Option<Pick>> = const { RefCell::new(None) }; // gets the index of a closable row whose × was clicked
     static MKEYS: RefCell<(String, Vec<&'static str>)> = const { RefCell::new((String::new(), Vec::new())) };
@@ -1052,102 +644,31 @@ const MW: i32 = 272; // menu width
 const MROW: i32 = 38;
 const MHEAD_H: i32 = 58;
 
-/// Menu flyout above the bar, centered on screen x `cx`. `pick` gets the index of the chosen item (not called on cancel).
-/// A right click while a menu is open replaces it.
-pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items: Vec<MItem>, pick: impl FnOnce(usize) + 'static) {
-    if is_open(Kind::Menu) {
-        close_now();
-    }
-    MITEMS.set(items);
-    MHEAD.set(head);
-    MPICK.set(Some(Box::new(pick)));
-    MCLOSE.set(None);
-    MKEYS.set((String::new(), Vec::new()));
-    MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
-    toggle(Kind::Menu);
+thread_local! {
+    // a menu of long names (the sound outputs) asks for more width: taken by the next menu() and kept while it is open
+    static MENU_ADD: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // (for the next menu, of the open one)
 }
-
-/// What the × of a closable row of the menu just opened does: gets that row's index. The menu closes, nothing is picked.
-pub fn menu_closer(close: impl FnOnce(usize) + 'static) {
-    MCLOSE.set(Some(Box::new(close)));
+/// The menu's width, row height and header height: the Mac's menus are narrower and denser.
+fn mw() -> i32 {
+    (if crate::mac() { 252 } else { MW }) + MENU_ADD.get().1
 }
-
-/// The × of a closable menu row, at its right end (logical px; the row runs from `t` to `b`).
-fn close_box(w: i32, t: i32, b: i32) -> RECT {
-    let s = (b - t - 8).clamp(14, 28);
-    r(w - 12 - s, (t + b - s) / 2, w - 12, (t + b + s) / 2)
-}
-
-/// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
-pub fn menu_keys(keys: Vec<&'static str>) {
-    // shown after the name: the letters were there but nothing told which (#321)
-    MITEMS.with_borrow_mut(|items| {
-        for (it, k) in items.iter_mut().zip(&keys).filter(|(_, k)| !k.is_empty()) {
-            it.label += &format!(" ({})", k.to_uppercase());
-        }
-    });
-    MKEYS.set((String::new(), keys));
-}
-
-/// (top, bottom) of each menu item in logical px, and the panel height.
-fn menu_rows() -> (Vec<(i32, i32)>, i32) {
-    let mut y = if MHEAD.with_borrow(|h| h.is_some()) { MHEAD_H + 9 } else { 6 };
-    // a long menu on a small or scaled screen gets lower rows instead of running off it
-    let row = MITEMS.with_borrow(|m| {
-        let seps = m.iter().filter(|i| i.sep).count() as i32;
-        let room = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - bar_h() - sc(24)) * 100 / sc(100).max(1);
-        ((room - y - 6 - 9 * seps) / (m.len() as i32).max(1)).clamp(22, MROW)
-    });
-    let rows = MITEMS.with_borrow(|m| {
-        m.iter()
-            .map(|it| {
-                if it.sep {
-                    y += 9;
-                }
-                y += row;
-                (y - row, y)
-            })
-            .collect()
-    });
-    (rows, y + 6)
-}
-
-/// Right-click menu of an empty spot of the bar.
-pub fn context_menu(x: i32) {
-    let pu = crate::purge_installed();
-    let mut items = vec![
-        MItem::new(t!("Параметры Windows", "Windows Settings", ja: "Windows の設定", pt: "Configurações do Windows", zh: "Windows 设置")).hint("Win+I"),
-        MItem::new(t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化")),
-        MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器")).hint("Ctrl+Shift+Esc").sep(),
-        MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理")),
-        MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件")),
-        MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")),
-        MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏")).danger().sep(),
-    ];
-    if pu {
-        items.insert(6, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）")).danger());
-    }
-    menu(x, None, items, move |i| unsafe {
-        let i = if pu && i == 6 { 99 } else { i };
-        match i {
-            0 => open(&wide("ms-settings:")),
-            1 => open(&wide("ms-settings:personalization")),
-            // with rtaskmgr-win32 installed this is our task manager; a full path because explorer.exe does not search PATH
-            2 => open(&wide(&format!(r"{}\System32\taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())))),
-            3 => open_cleaner(),
-            99 => crate::open_purge(),
-            // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
-            4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
-            5 => crate::bar_settings(),
-            _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
-        }
-    });
-}
+fn mrow() -> i32 { if crate::mac() { 30 } else { MROW } }
+fn mhead_h() -> i32 { if crate::mac() { 50 } else { MHEAD_H } }
 
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
-    FLY.set(None);
+    unsafe {
+        close_pin_group(h, true);
+        cancel_pin_drag(true);
+    }
+    match FLY.replace(None) {
+        Some(Kind::Start) => start_changed(),
+        Some(Kind::Menu) => { MPICK.take(); } // release a pin's shell context menu even on dismissal
+        _ => {}
+    }
+    START_HW.store(0, Relaxed);
+    READ_TARGET.store(0, Relaxed);
     if h.is_null() {
         return;
     }
@@ -1174,10 +695,27 @@ unsafe fn kill_ghost() {
     }
 }
 
+fn opening_opacity(now: u64) -> f32 {
+    let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 /// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
+    if crate::mac() {
+        if hw == g {
+            kill_ghost();
+        } else {
+            if hw == FH.get() {
+                let (x, y) = FIN.get();
+                SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            KillTimer(hw, 3);
+        }
+        return;
+    }
     if hw == g {
         let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
         let q = t * t;
@@ -1187,12 +725,11 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-        let p = 1.0 - (1.0 - t).powi(3);
+        let p = opening_opacity(now);
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if t >= 1.0 {
+        if now.saturating_sub(T0.get()) >= 220 {
             KillTimer(hw, 3);
         }
     } else {
@@ -1220,7 +757,23 @@ pub(crate) fn move_over_pill(x: i32) {
     let x = x.min(unsafe { GetSystemMetrics(SM_CXSCREEN) } - sc(size(Kind::Start).0) - sc(8)).max(sc(8));
     let y = FIN.get().1;
     FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    let rise = if crate::mac() { 0 } else { sc(14) };
+    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+// Re-evaluate visibility after the flyout transition, even if the fullscreen poll is asleep.
+/// `--preview start` with OXID_PREVIEW_TYPE: Start as it is with `q` typed.
+pub(crate) unsafe fn preview_type(q: &str) {
+    QUERY.set(q.to_string());
+    QUERY_GEN.set(QUERY_GEN.get().wrapping_add(1));
+    InvalidateRect(FH.get(), null(), 0);
+}
+
+fn start_changed() {
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        unsafe { PostMessageW(bar, START_CHANGED, 0, 0) };
+    }
 }
 
 unsafe fn repaint_bar() {
@@ -1240,10 +793,78 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     let y = if unsafe { GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 { y.max(mi.rcMonitor.top + sc(8)) } else { y };
     FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    FIN_TOP.set(top);
+    let rise = if crate::mac() { 0 } else { sc(14) };
+    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Moves the just opened menu next to another monitor's bar (`bar`, screen coordinates) and centres it on screen x `cx`:
+/// a right click on that bar opens its menu over the click, the way a right click on the primary bar does.
+pub(crate) fn move_menu(cx: i32, bar: RECT, top: bool) {
+    if !is_open(Kind::Menu) {
+        return;
+    }
+    let (w, h) = (sc(size(Kind::Menu).0), sc(size(Kind::Menu).1));
+    let mut mi: MONITORINFO = unsafe { zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let (lo, hi, mtop) = if unsafe { GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
+        (mi.rcMonitor.left, mi.rcMonitor.right, mi.rcMonitor.top)
+    } else {
+        (bar.left, bar.right, bar.top)
+    };
+    let x = (cx - w / 2).min(hi - w - sc(8)).max(lo + sc(8));
+    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h }.max(mtop + sc(8));
+    FIN.set((x, y));
+    FIN_TOP.set(top);
+    let rise = if crate::mac() { 0 } else { sc(14) };
+    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Preserve the monitor and the edge the flyout was attached to, including during its slide-in.
+unsafe fn resize_state_panel(hw: HWND, k: Kind) {
+    let (w, h) = (sc(size(k).0), sc(size(k).1));
+    let mut r: RECT = zeroed();
+    if GetClientRect(hw, &mut r) == 0 || (r.right, r.bottom) == (w, h) { return; }
+    let (x, y) = FIN.get();
+    let y = if FIN_TOP.get() { y } else { y + r.bottom - h };
+    FIN.set((x, y));
+    // the glass does not rise as it fades in, and cuts its own corners (liquid.rs)
+    let offset = if crate::mac() { 0 } else { ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32 };
+    SetWindowPos(hw, null_mut(), x, y + offset, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if !crate::mac() {
+        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+    }
+}
+
+unsafe fn begin_state_reads(hw: HWND, k: Kind) {
+    if !matches!(k, Kind::Quick | Kind::Wifi) {
+        return;
+    }
+    READ_GENERATION.set(READ_GENERATION.get() + 1);
+    READ_TARGET.store(hw as isize, Relaxed);
+    SCAN_NETWORKS.set(k == Kind::Wifi);
+    NET_READ.with_borrow_mut(|slot| slot.requested = true);
+    QUICK_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
+    BRIGHT_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
+    deliver_reads(hw, k);
 }
 
 pub fn toggle(k: Kind) {
+    open_panel(k, None);
+}
+
+/// A standalone preview has no sign-in scan. Prepare the hidden flyout in
+/// parallel with that scan, but always finish loading before its first paint.
+pub fn preview_start(mut catalog: Option<std::thread::JoinHandle<()>>) {
+    if catalog.is_none() { load_apps(); }
+    if crate::mac() {
+        // Glass sizes the window by its favorites, which need the catalog.
+        if let Some(job) = catalog.take() { job.join().unwrap(); }
+    }
+    open_panel(Kind::Start, catalog);
+}
+
+fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
@@ -1253,70 +874,134 @@ pub fn toggle(k: Kind) {
     // No debounce here: a Win press right after the panel closed (or while it is still fading out) must open it. The bar is
     // WS_EX_NOACTIVATE, so the click that closes the panel never comes back as a second toggle of its own.
     close();
+    crate::liquid::note("open: start");
     unsafe {
         HV.with_borrow_mut(|m| m.retain(|k, _| *k < 1_000_000)); // flyout keys are >= 1_000_000: no stale glow from the last panel
         CTX.set(None);
         QUERY.set(String::new());
+        QUERY_GEN.set(QUERY_GEN.get().wrapping_add(1));
         SELALL.set(false);
         SCROLL.set(0);
+        SCROLL_Y.set(0);
         SEL.set(0);
         PASS.set(None);
         NOTE.set(String::new());
         CONFIRM.set(-1);
         OVER.set(None);
-        let mut t: SYSTEMTIME = zeroed();
-        GetLocalTime(&mut t);
-        CAL.set((t.wYear as i32, t.wMonth as i32));
+        if k == Kind::Cal {
+            let t = display_now();
+            CAL.set((t.wYear as i32, t.wMonth as i32));
+        }
+        SELDAY.set((0, 0, 0)); // each opening starts on today
+        REM_TEXT.set(String::new());
+        REM_PAST.set(false);
         match k {
             Kind::Wifi => {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-                read_nets();
+                // Until the first reply, do not offer an adapter/network from a previous opening.
+                NETS.set(Vec::new());
+                CONN.set(None);
+                NO_ACCESS.set(false);
+                NET_READY.set(false);
             }
             Kind::Quick => {
-                read_brightness();
-                read_nets();
+                read_volume();
                 crate::quick::refresh();
             }
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
-                std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
+                close_pin_group(null_mut(), false);
+                cancel_pin_drag(false);
+                let empty = lock_apps().is_empty();
+                let stale = now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
+                if catalog.is_none() && (empty || stale) {
+                    // refresh at most once a minute, never blocking Start open and not while it slides in
+                    std::thread::spawn(move || {
+                        if !empty {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                        }
+                        load_apps();
+                    });
+                }
             }
             _ => {}
         }
-        let (w, h) = (sc(size(k).0), sc(size(k).1));
+        crate::liquid::note("open: state read");
+        let (w, h) = size(k);
+        let (w, h) = (sc(w), sc(h));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
             Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
+            // the macOS dock: panels line up with its right end, not the screen's
+            _ if crate::mac_dock() => { let (bx, bw) = crate::bar_x_w(); (bx + bw - w).min(sw - w - sc(8)).max(sc(8)) }
             _ => sw - w - sc(8),
         } };
+        let quiet = PREVIEW.load(Relaxed) && crate::liquid::PICTURE.get().is_some(); // drawn into a picture, not shown
         let class = wide("topbar_fly");
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        // the macOS style: glass, so not layered (DWM blurs only behind plain windows), and no fade: it is there at once
+        let glass = crate::mac();
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if glass { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if glass { fy } else { fy + sc(14) }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         if hw.is_null() { return; }
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        if quiet {
+            // nothing of it is on screen: the pointer and its wheel go to what is under it
+            SetWindowLongPtrW(hw, GWL_EXSTYLE, GetWindowLongPtrW(hw, GWL_EXSTYLE) | (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize);
+        }
+        if glass {
+            crate::mac_glass(hw); // also tells Windows not to round the window: the glass has its own corners
+        } else {
+            SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        }
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
             for m in [WM_DROPFILES, 0x49 /* WM_COPYGLOBALDATA */, WM_COPYDATA] {
                 ChangeWindowMessageFilterEx(hw, m, MSGFLT_ALLOW, null_mut());
             }
+            START_HW.store(hw as isize, Relaxed);
+            if catalog.is_none() {
+                drain_ready_icons(); // absorb icons pre-warmed at startup before the first paint
+                enqueue_missing_icons();
+            }
         }
         FIN.set((x, fy));
+        FIN_TOP.set(at_top());
         T0.set(now_ms());
-        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+        ICON_WAIT.set(false);
+        if !glass {
+            SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+        }
         FH.set(hw);
         FLY.set(Some(k));
-        ShowWindow(hw, SW_SHOW);
         if k == Kind::Start {
+            start_changed();
+        }
+        begin_state_reads(hw, k);
+        crate::liquid::note("open: window made");
+        ShowWindow(hw, SW_SHOW);
+        crate::liquid::note("open: shown");
+        if let Some(job) = catalog {
+            job.join().unwrap();
+            drain_ready_icons();
+            enqueue_missing_icons();
+            T0.set(now_ms()); // start the fade with the complete list
+        }
+        if k == Kind::Start || glass {
             // The fade changes only opacity and position. Draw Start before it begins.
+            // Glass: a layered window gets no paint message for being shown, so every panel but Start stayed empty
+            // until its once-a-second refresh came round: up to a second of nothing after the click.
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         }
-        force_fg(hw);
-        SetTimer(hw, 1, 1000, None);
+        if !quiet {
+            force_fg(hw);
+        }
+        crate::liquid::note("open: focused");
+        if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
+            SetTimer(hw, 1, 1000, None);
+        }
         SetTimer(hw, 3, 15, None);
     }
 }
@@ -1324,95 +1009,70 @@ pub fn toggle(k: Kind) {
 // ---------- actions ----------
 
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
-    let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
+    let (left, len) = (rect.left + sc(8), rect.right - rect.left - sc(16 + SL_PCT_W));
+    let f = ((x - left) as f32 / len as f32).clamp(0.0, 1.0);
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
     } else {
-        BRIGHT.store(((f * 100.0) as i32).max(1), Relaxed);
+        // the screen follows the drag, not only the release: write each level the pointer passes (#558)
+        let (v, write) = crate::slider::brightness_at(BRIGHT.get(), x, left, len);
+        BRIGHT.set(v);
+        if let Some(v) = write {
+            set_brightness(v);
+        }
     }
 }
 
-/// Wi-Fi radio on/off (the Wi-Fi tile), software radio of every adapter (first PHY of each).
-unsafe fn wifi_radio(on: bool) {
-    crate::quick::set_wifi(on, move || unsafe { wifi_radio_wlan(on) });
-}
-
-/// The adapter's own software radio switch (the fallback): it cannot undo what Windows' radio manager switched off.
-unsafe fn wifi_radio_wlan(on: bool) {
-    for_each_wlan(|h, g| {
-        let s = WLAN_PHY_RADIO_STATE { dwPhyIndex: 0, dot11SoftwareRadioState: if on { dot11_radio_state_on } else { dot11_radio_state_off }, dot11HardwareRadioState: dot11_radio_state_on };
-        WlanSetInterface(h, g, wlan_intf_opcode_radio_state, size_of::<WLAN_PHY_RADIO_STATE>() as u32, &s as *const _ as *const _, null());
-    });
+// Keep plain and elevated Enter on the same result, including the initial favourites view.
+fn enter_target() -> Act {
+    if SEL.get() == 0 && QUERY.with_borrow(|q| q.is_empty()) && fav_on()
+        && let Some(&ai) = favorites().first()
+    {
+        return Act::Fav(ai);
+    }
+    Act::App(SEL.get())
 }
 
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
 unsafe fn launch(i: usize) -> bool {
-    let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
-    if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
-        let mut open = OPEN_GROUP.lock().unwrap();
+    let Some(app) = filtered().get(i).and_then(|&ai| lock_apps().get(ai).cloned()) else { return false };
+    if let Some(g) = app.path_str.strip_prefix(GROUP) {
+        let mut open = lock_open_group();
         *open = if *open == g { String::new() } else { g.to_string() };
+        drop(open);
+        OPEN_GROUP_GEN.set(OPEN_GROUP_GEN.get().wrapping_add(1));
+        if !crate::mac() {
+            clamp_start_scroll(size(Kind::Start).0);
+        }
         InvalidateRect(FH.get(), null(), 0);
         return false; // the panel stays
     }
-    if wstr(&app.1).starts_with("shell:") {
-        bump_name(&app.0); // open() counts only .lnk files
+    if app.is_store {
+        bump_name(&app.name); // open() counts only .lnk files
     }
-    open(&app.1);
+    open(&app.path);
     true
 }
 
-/// Right-click menu of a Start app: open, open as administrator, show the shortcut's folder.
-unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
-    let Some(lnk) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| a.1.clone())) else { return };
-    let m = CreatePopupMenu();
-    let path = wstr(&lnk);
-    if path.starts_with(GROUP) {
-        DestroyMenu(m);
-        return;
-    }
-    let file = !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
-    let pin_label = if start_pinned(&path) { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单") };
-    let menu = [
-        (1, t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开")),
-        (2, t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行")),
-        (3, t!("Расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置")),
-        (4, pin_label),
-    ];
-    for (id, label) in menu {
-        if file || id == 1 || id == 4 {
-            AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
-        }
-    }
-    let mut pt = POINT { x, y };
-    ClientToScreen(hw, &mut pt);
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
-    DestroyMenu(m);
-    match cmd {
-        1 => _ = launch(i),
-        2 => {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
-        }
-        3 => {
-            let p = String::from_utf16_lossy(&lnk[..lnk.len().saturating_sub(1)]);
-            winrust_common::reveal(&p);
-        }
-        4 => {
-            start_toggle(&path);
-            return; // stay open, the list just changed
-        }
-        _ => return,
-    }
-    close();
-}
-
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
+
     match a {
         Act::VolSlide | Act::BrightSlide => {
+            if a == Act::BrightSlide {
+                BRIGHT_READ.with_borrow_mut(ReadSlot::invalidate);
+            }
             DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
             SetCapture(FH.get());
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
+        Act::WifiScan => {
+            SCAN_SPIN.set(now_ms());
+            SCAN_NETWORKS.set(true);
+            NET_READ.with_borrow_mut(|slot| slot.requested = true);
+            deliver_reads(FH.get(), Kind::Wifi); // the 1 s timer then shows what the scan finds
+            InvalidateRect(FH.get(), null(), 0);
+        }
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -1425,22 +1085,25 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 None => {
                     // no answer from the radio list (still reading, or Windows hides it from us): do not sit silent, show Windows' page
                     crate::quick::refresh();
-                    NOTE.set(t!("Нет данных о Bluetooth, открываю параметры", "No Bluetooth state, opening Settings", ja: "Bluetooth の状態を取得できません。設定を開きます", pt: "Sem estado do Bluetooth, abrindo as Configurações", zh: "无法获取蓝牙状态，正在打开设置").into());
+                    NOTE.set(t!("Нет данных о Bluetooth, открываю параметры", "No Bluetooth state, opening Settings", ja: "Bluetooth の状態を取得できません。設定を開きます", pt: "Sem estado do Bluetooth, abrindo as Configurações", zh: "无法获取蓝牙状态，正在打开设置", es: "Sin estado de Bluetooth; abriendo Configuración", de: "Kein Bluetooth-Status, Einstellungen werden geöffnet", fr: "État Bluetooth indisponible, ouverture des Paramètres", tr: "Bluetooth durumu alınamadı, Ayarlar açılıyor", tw: "無法取得藍牙狀態，正在開啟設定").into());
                     open(&wide("ms-settings:bluetooth"));
                     close();
                 }
             },
-            2 => crate::quick::set(true, !crate::quick::airplane().unwrap_or(false)),
+            2 => {
+                NET_READ.with_borrow_mut(ReadSlot::invalidate);
+                crate::quick::set(true, !crate::quick::airplane().unwrap_or(false));
+            }
             3 => {
                 let mut pt: POINT = zeroed();
                 GetCursorPos(&mut pt);
                 let (nar, mag) = (crate::quick::running("Narrator.exe"), crate::quick::running("Magnify.exe"));
                 let (sticky, filter) = (crate::quick::sticky_keys(), crate::quick::filter_keys());
                 let items = vec![
-                    MItem::new(t!("Экранный диктор", "Narrator", ja: "ナレーター", pt: "Narrador", zh: "讲述人")).hint("Win+Ctrl+Enter").on(nar),
-                    MItem::new(t!("Экранная лупа", "Magnifier", ja: "拡大鏡", pt: "Lupa", zh: "放大镜")).hint("Win +/Esc").on(mag),
-                    MItem::new(t!("Залипание клавиш", "Sticky keys", ja: "固定キー機能", pt: "Teclas de Aderência", zh: "粘滞键")).on(sticky).sep(),
-                    MItem::new(t!("Фильтрация ввода", "Filter keys", ja: "フィルター キー機能", pt: "Teclas de Filtro", zh: "筛选键")).on(filter),
+                    MItem::new(t!("Экранный диктор", "Narrator", ja: "ナレーター", pt: "Narrador", zh: "讲述人", es: "Narrador", de: "Sprachausgabe", fr: "Narrateur", tr: "Ekran Okuyucusu", tw: "朗讀程式")).hint("Win+Ctrl+Enter").on(nar),
+                    MItem::new(t!("Экранная лупа", "Magnifier", ja: "拡大鏡", pt: "Lupa", zh: "放大镜", es: "Lupa", de: "Bildschirmlupe", fr: "Loupe", tr: "Büyüteç", tw: "放大鏡")).hint("Win +/Esc").on(mag),
+                    MItem::new(t!("Залипание клавиш", "Sticky keys", ja: "固定キー機能", pt: "Teclas de Aderência", zh: "粘滞键", es: "Teclas especiales", de: "Einrastfunktion", fr: "Touches rémanentes", tr: "Yapışkan Tuşlar", tw: "相黏鍵")).on(sticky).sep(),
+                    MItem::new(t!("Фильтрация ввода", "Filter keys", ja: "フィルター キー機能", pt: "Teclas de Filtro", zh: "筛选键", es: "Teclas filtro", de: "Anschlagverzögerung", fr: "Touches filtres", tr: "Filtre Tuşları", tw: "篩選鍵")).on(filter),
                 ];
                 menu(pt.x, None, items, move |i| match i {
                     0 => keys(&[VK_LWIN, VK_CONTROL, VK_RETURN]),
@@ -1449,11 +1112,14 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     _ => crate::quick::set_keys(true, !filter),
                 });
             }
-            4 => crate::quick::set_energy_saver(!crate::quick::energy_saver()),
+            4 => {
+                crate::quick::set_energy_saver(!crate::quick::energy_saver());
+                quick_changed();
+            }
             6 => match crate::quick::hotspot() {
                 Some(on) => crate::quick::set_hotspot(!on),
                 None => {
-                    NOTE.set(t!("Нет подключения к интернету для раздачи, открываю параметры", "No internet connection to share, opening Settings", ja: "共有できるインターネット接続がありません。設定を開きます", pt: "Sem conexão com a internet para compartilhar, abrindo as Configurações", zh: "没有可共享的互联网连接，正在打开设置").into());
+                    NOTE.set(t!("Нет подключения к интернету для раздачи, открываю параметры", "No internet connection to share, opening Settings", ja: "共有できるインターネット接続がありません。設定を開きます", pt: "Sem conexão com a internet para compartilhar, abrindo as Configurações", zh: "没有可共享的互联网连接，正在打开设置", es: "No hay conexión a internet para compartir, abriendo Configuración", de: "Keine Internetverbindung zum Teilen, Einstellungen werden geöffnet", fr: "Aucune connexion Internet à partager, ouverture des Paramètres", tr: "Paylaşılacak internet bağlantısı yok, Ayarlar açılıyor", tw: "沒有可分享的網際網路連線，正在開啟設定").into());
                     open(&wide("ms-settings:network-mobilehotspot"));
                     close();
                 }
@@ -1462,6 +1128,8 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 if !crate::quick::set_night_light(!crate::quick::night_light().unwrap_or(false)) {
                     open(&wide("ms-settings:nightlight")); // no state of its own yet (never set up) or an unknown layout
                     close();
+                } else {
+                    quick_changed();
                 }
             }
             8 => {
@@ -1476,17 +1144,20 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::Mute => toggle_mute(),
-        Act::Menu(i) => {
-            close();
-            if let Some(pick) = MPICK.take() {
-                pick(i as usize);
-            }
-        }
+        Act::Outputs => output_menu(true),
+        Act::Menu(i) => pick_menu(i as usize),
         Act::MenuClose(i) => {
             close();
-            MPICK.take();
+            MHEAD_ACT.take();
             if let Some(shut) = MCLOSE.take() {
                 shut(i as usize);
+            }
+        }
+        Act::MenuHead => {
+            close_now(); // drop the menu at once so its fade does not sit over what the header opens (#713)
+            MCLOSE.take();
+            if let Some(act) = MHEAD_ACT.take() {
+                act();
             }
         }
         Act::Settings(u) => {
@@ -1494,11 +1165,15 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
+        Act::Link(i) => {
+            link_go(i as usize);
+            close();
+        }
         Act::Store => {
             if open_store() {
                 close();
             } else {
-                note(t!("Магазин модов работает вместе с поиском rust-search: установите его в WinRust", "The mod store comes with rust-search: install it from WinRust", ja: "MOD ストアは rust-search と一緒に動作します: WinRust でインストールしてください", pt: "A loja de mods vem com o rust-search: instale-o pela WinRust", zh: "模组商店需要 rust-search：请在 WinRust 中安装"));
+                note(t!("Магазин модов работает вместе с поиском rust-search: установите его в WinRust", "The mod store comes with rust-search: install it from WinRust", ja: "MOD ストアは rust-search と一緒に動作します: WinRust でインストールしてください", pt: "A loja de mods vem com o rust-search: instale-o pela WinRust", zh: "模组商店需要 rust-search：请在 WinRust 中安装", es: "La tienda de mods viene con rust-search: instálalo desde WinRust", de: "Der Mod-Store gehört zu rust-search: Installieren Sie es über WinRust", fr: "La boutique de mods est fournie avec rust-search : installez-le depuis WinRust", tr: "Mod mağazası rust-search ile gelir; WinRust üzerinden yükle", tw: "模組商店隨附於 rust-search：請從 WinRust 安裝"));
             }
         }
         Act::CalPrev | Act::CalNext => {
@@ -1511,9 +1186,22 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::NoteOpen(id) => crate::notif::open(id),
         Act::NoteClear => crate::notif::clear(),
         Act::CalToday => {
-            let mut t: SYSTEMTIME = zeroed();
-            GetLocalTime(&mut t);
+            let t = display_now();
             CAL.set((t.wYear as i32, t.wMonth as i32));
+            SELDAY.set((0, 0, 0));
+        }
+        Act::CalDay(d) => {
+            let (y, m) = CAL.get();
+            SELDAY.set((y, m, d));
+        }
+        Act::RemAdd => {
+            REM_PAST.set(false);
+            rem_commit();
+        }
+        Act::RemDel(i) => {
+            if let Some(r) = crate::rem::on_day(pick_day()).get(i) {
+                crate::rem::remove(r);
+            }
         }
         Act::Net(i) => {
             let n = NETS.with_borrow(|n| n.get(i).map(|n| (n.connected, n.profile.clone(), n.auth, n.secure, n.ssid.clone(), n.g)));
@@ -1534,7 +1222,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         }
         Act::NetOff => {
             for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
-            NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开").into());
+            CONNECTING.set(None);
+            NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开", es: "Desconectado", de: "Getrennt", fr: "Déconnecté", tr: "Bağlı değil", tw: "已中斷連線").into());
+            networks_changed();
         }
         Act::Ctx(j) => {
             let Some((ssid, ..)) = CTX.take() else { return };
@@ -1558,8 +1248,23 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 close();
             }
         }
+        Act::Fav(ai) => {
+            let Some(app) = APPS.lock().unwrap().get(ai).cloned() else { return };
+            if app.is_store {
+                bump_name(&app.name);
+            }
+            open(&app.path);
+            close();
+        }
+        Act::PinGroupBackdrop | Act::PinGroupCard => {
+            close_pin_group(FH.get(), true);
+        }
+        Act::PinGroupTitle => {
+            start_group_rename(FH.get(), rect, x);
+        }
+        Act::PinItem(_) | Act::PinGroupMember(_) => {}
         Act::Power(p) => {
-            if p >= 2 && CONFIRM.get() != p as i32 {
+            if matches!(p, 2 | 3) && CONFIRM.get() != p as i32 {
                 CONFIRM.set(p as i32); // first click only arms it
                 return;
             }
@@ -1570,10 +1275,16 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 }
                 1 => {
                     // on its own thread: the call returns only after wake-up
-                    std::thread::spawn(|| sleep_now());
+                    std::thread::spawn(sleep_now);
                 }
+                // the macOS style with a Windows update waiting: the buttons say "Update and ...", and do that
+                2 if update_at_power() && crate::mac::power_with_update(true) => {}
+                3 if update_at_power() && crate::mac::power_with_update(false) => {}
                 2 => {
                     let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+                }
+                4 => {
+                    let _ = Command::new("shutdown").arg("/h").creation_flags(NO_WINDOW).spawn();
                 }
                 _ => {
                     let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
@@ -1585,11 +1296,486 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
 
 pub use winrust_common::power::sleep_now;
 
+/// Start's restart and shut down buttons finish a waiting Windows update on the way (the macOS style).
+fn update_at_power() -> bool {
+    crate::mac() && crate::mac::update_waits()
+}
+
 // ---------- painting ----------
 
+/// Start in the macOS style, laid out like Spotlight: a big search line over a hairline, the apps as plain rows on the
+/// glass with their icons scaled smoothly, the chosen row filled in the system blue, quiet power buttons at the foot.
+/// The rows sit where rects() puts them, so clicks, keys and scrolling work as in the other styles.
+/// The Control Center on glass (the layout is described at QW).
+unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, f_small, f_glyph, f_gs, f_semi]: [HFONT; 5]) {
+    use crate::mac::{fill_round, wash};
+    let rs = rects(Kind::Quick);
+    let at = |a: Act| rs.iter().find(|x| x.1 == a).map(|x| x.0);
+    let (q, states, tiles) = { let _t = crate::liquid::Span::new("    q-state"); tile_faces() };
+    let light = style().light();
+    let white = rgb(255, 255, 255);
+    let soft = mix(pal().text, pal().dim, 0.45); // names under the round buttons, icons that do nothing
+    let f_tiny = CreateFontW(-sc(11), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+    // a round icon button: lit in the accent when on, a patch of lighter glass when off
+    let badge = |rc: RECT, on: bool, over: bool| {
+        if on {
+            fill(dc, rc, if over { mix(pal().accent, white, 0.1) } else { pal().accent }, rc.right - rc.left);
+        } else {
+            wash(dc, rc, if over { 0.2 } else { 0.12 }, (rc.right - rc.left) / 2);
+        }
+    };
+
+    let drawn = tiles_drawn();
+    let vis = visible_tiles();
+    let grab = TILE_GRAB.get().filter(|&g| dragging(g) && vis.contains(&g.0));
+    let lifted = grab.map(|g| g.0 as usize);
+    // the place each tile is in, or is making for while one is dragged over the others; the dragged one keeps the
+    // shape of the place it was taken from until it is dropped
+    let to = visible_order(
+        match grab {
+            Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
+            None => order(),
+        },
+        tile_caps(),
+    );
+    let mut ids: Vec<usize> = vis.into_iter().map(|i| i as usize).filter(|&i| Some(i) != lifted).collect();
+    ids.extend(lifted); // last, so it passes over the others
+    for i in ids {
+        let (glyph, label, sub) = &tiles[i];
+        let up = lifted == Some(i);
+        let p = if up { place_of(i as u8) } else { to.iter().position(|&x| x as usize == i).unwrap_or(0) };
+        let ((tl, tt), (tw, th)) = (drawn[i], slot_size(p));
+        let (on, over) = (states[i], hot(Act::Tile(i as u8)) && lifted.is_none());
+        let ink = if on { on_accent() } else { pal().text };
+        let icon = |rc: RECT| {
+            if i == 0 {
+                // the same arcs as the dock: lit by the signal, a cross when not connected
+                let faint = mix(ink, if on { pal().accent } else if light { rgb(225, 227, 232) } else { rgb(70, 72, 80) }, 0.55);
+                wifi_glyph(dc, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, faint, if q < 0 { 1 } else { 0 });
+            } else {
+                SelectObject(dc, f_glyph);
+                text(dc, glyph, rc, ink, DT_CENTER);
+            }
+        };
+        if p < 4 {
+            let full = r(tl, tt, tl + tw, tt + th);
+            wash(dc, full, if up { 0.22 } else if over { 0.14 } else { 0.09 }, sc(20));
+            let b = r(tl + 10, tt + 12, tl + 46, tt + 48);
+            badge(b, on, false);
+            icon(b);
+            let arrow = if up { None } else { more_rect(i as u8) };
+            let right = tl + tw - if arrow.is_some() { 36 } else { 10 };
+            SelectObject(dc, f_semi);
+            if sub.is_empty() {
+                text(dc, label.as_str(), r(tl + 54, tt, right, tt + th), pal().text, DT_LEFT);
+            } else {
+                text(dc, label.as_str(), r(tl + 54, tt + 12, right, tt + 30), pal().text, DT_LEFT);
+                SelectObject(dc, f_small);
+                text(dc, sub, r(tl + 54, tt + 30, right, tt + 47), pal().dim, DT_LEFT);
+            }
+            if let Some((mr, ma)) = arrow {
+                wash(dc, mr, if hot(ma) { 0.14 } else { 0.0 }, sc(15));
+                SelectObject(dc, f_gs);
+                text(dc, "\u{E76C}", mr, if hot(ma) { pal().text } else { pal().dim }, DT_CENTER);
+            }
+        } else {
+            let cx = tl + tw / 2;
+            let b = r(cx - 22, tt + 2, cx + 22, tt + 46);
+            if up {
+                wash(dc, RECT { left: b.left - sc(3), top: b.top - sc(3), right: b.right + sc(3), bottom: b.bottom + sc(3) }, 0.14, sc(25));
+            }
+            badge(b, on, over);
+            icon(b);
+            // the name in up to two lines, centred under the button
+            SelectObject(dc, f_tiny);
+            SetTextColor(dc, if on || over { pal().text } else { soft });
+            let mut lr = r(tl + 1, tt + 50, tl + tw - 1, tt + 80);
+            DrawTextW(dc, wide(label).as_ptr(), -1, &mut lr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS | 0x2000 /* DT_EDITCONTROL: no half line */);
+        }
+    }
+
+    // the sliders: a capsule that fills up to a white knob, the icon in a round button at its left
+    let (vol, muted) = VOL.get();
+    let slider = |y: i32, frac: f32, glyph: &str, ink: u32, press: Option<Act>| {
+        let b = r(QM, y + 4, QM + 32, y + 36);
+        if let Some(a) = press {
+            wash(dc, b, if hot(a) { 0.18 } else { 0.09 }, sc(16));
+        }
+        SelectObject(dc, f_glyph);
+        text(dc, glyph, b, ink, DT_CENTER);
+        let c = r(QM + 38, y + 5, w - QM, y + 35);
+        let (cw, kd) = ((c.right - c.left) as f32, (c.bottom - c.top) as f32);
+        wash(dc, c, 0.12, (kd / 2.0) as i32);
+        let end = kd + (cw - kd) * frac.clamp(0.0, 1.0);
+        let (x, yy) = (c.left as f32, c.top as f32);
+        fill_round(dc, x, yy, end, kd, kd / 2.0, if light { pal().accent } else { rgb(236, 237, 240) }, 1.0);
+        // the knob: white, with a faint dark ring that sets it off from the fill
+        fill_round(dc, x + end - kd - 1.0, yy - 1.0, kd + 2.0, kd + 2.0, kd / 2.0 + 1.0, rgb(0, 0, 0), 0.16);
+        fill_round(dc, x + end - kd, yy, kd, kd, kd / 2.0, white, 1.0);
+    };
+    let mut y = sl_top();
+    let b = BRIGHT.get();
+    if b >= 0 {
+        slider(y, b as f32 / 100.0, "\u{E706}", soft, None);
+        y += 44;
+    }
+    slider(y, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, if muted { BAD } else { pal().text }, Some(Act::Mute));
+    // where the sound goes: the device's name in a capsule, a click lists the others to switch to
+    if let Some(row) = at(Act::Outputs) {
+        wash(dc, row, if hot(Act::Outputs) { 0.17 } else { 0.08 }, (row.bottom - row.top) / 2);
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E7F5}", RECT { right: row.left + sc(38), ..row }, soft, DT_CENTER);
+        SelectObject(dc, f_small);
+        crate::OUTPUT_NAME.with_borrow(|name| {
+            let label = if name.is_empty() { output_title() } else { name.as_str() };
+            text(dc, label, RECT { left: row.left + sc(38), right: row.right - sc(32), ..row }, pal().text, DT_LEFT);
+        });
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E76C}", RECT { left: row.right - sc(32), ..row }, soft, DT_CENTER);
+    }
+
+    // the player: what plays now, previous / play or pause / next
+    let mc = media_card(w);
+    wash(dc, mc, 0.09, sc(20));
+    let m = crate::quick::MEDIA.lock().unwrap().clone();
+    let tr = RECT { left: mc.left + sc(16), top: mc.top + sc(11), right: mc.right - sc(12 + 40 * 3 + 6), bottom: mc.top + sc(31) };
+    match &m {
+        Some(m) => {
+            SelectObject(dc, f_semi);
+            let named = !m.artist.is_empty();
+            let title = if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题") } else { m.title.as_str() };
+            text(dc, title, if named { tr } else { RECT { top: mc.top, bottom: mc.bottom, ..tr } }, pal().text, DT_LEFT);
+            SelectObject(dc, f_small);
+            text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(18), ..tr }, pal().dim, DT_LEFT);
+        }
+        None => {
+            SelectObject(dc, f_txt);
+            text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada em reprodução", zh: "没有正在播放的内容"), RECT { top: mc.top, bottom: mc.bottom, ..tr }, pal().dim, DT_LEFT);
+        }
+    }
+    SelectObject(dc, f_glyph);
+    for (rc, a) in rs.iter().filter(|(_, a)| matches!(a, Act::Media(_))) {
+        let Act::Media(j) = *a else { continue };
+        if m.is_some() && hot(*a) {
+            wash(dc, *rc, 0.16, (rc.right - rc.left) / 2);
+        }
+        let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if m.as_ref().is_some_and(|m| m.playing) => "\u{E769}", _ => "\u{E768}" };
+        text(dc, glyph, *rc, if m.is_some() { pal().text } else { mix(pal().dim, pal().bg, 0.35) }, DT_CENTER);
+    }
+
+    // the foot: the battery in a capsule, the gear in a circle
+    let (pct, ac) = BAT.get();
+    if pct >= 0 {
+        let pill = r(QM, h - QM - 36, QM + 94, h - QM);
+        wash(dc, pill, 0.09, sc(18));
+        SelectObject(dc, f_glyph);
+        text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(QM + 10, h - QM - 36, QM + 38, h - QM), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
+        SelectObject(dc, f_semi);
+        text(dc, &format!("{pct}%"), r(QM + 44, h - QM - 36, QM + 90, h - QM), pal().text, DT_LEFT);
+    }
+    if let Some(gear) = at(Act::Settings("ms-settings:")) {
+        wash(dc, gear, if hot(Act::Settings("ms-settings:")) { 0.18 } else { 0.09 }, sc(18));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E713}", gear, pal().text, DT_CENTER);
+    }
+    SelectObject(dc, f_txt);
+    DeleteObject(f_tiny);
+}
+
+unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, f_small, f_glyph, f_gs, f_semi]: [HFONT; 5]) {
+    let k = Kind::Start;
+    let rs = rects(k);
+    let white = rgb(255, 255, 255);
+    let line = crate::mac::hair();
+    // the search line
+    let big = CreateFontW(-sc(20), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+    let gbig = CreateFontW(-sc(18), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
+    SelectObject(dc, gbig);
+    text(dc, "\u{E721}", r(18, 18, 50, 58), pal().dim, DT_CENTER);
+    SelectObject(dc, big);
+    let q = QUERY.with_borrow(|q| q.clone());
+    let field = r(58, 18, w - 64, 58);
+    if q.is_empty() {
+        text(dc, t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar apps", zh: "搜索应用"), field, mix(pal().dim, pal().bg, 0.2), DT_LEFT);
+    } else {
+        text(dc, &q, field, if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+    }
+    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if !q.is_empty() {
+        DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    }
+    let cx = (sc(58) + tr.right).min(sc(w - 64)) + sc(1);
+    fill(dc, RECT { left: cx, top: sc(26), right: cx + sc(2).max(1), bottom: sc(50) }, pal().accent, sc(2));
+    SelectObject(dc, f_txt);
+    DeleteObject(big);
+    DeleteObject(gbig);
+    if let Some((kr, ka)) = rs.iter().copied().find(|(_, a)| *a == Act::Keyboard) {
+        crate::mac::wash(dc, kr, if hot(ka) { 0.1 } else { 0.0 }, sc(8));
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { mix(pal().dim, pal().bg, 0.3) }, DT_CENTER);
+    }
+    fill(dc, r(0, 66 - 4, w, 66 - 4 + 1), line, 0);
+    let sel = SEL.get();
+    // the mod store: a row like an app's, its tile in the accent
+    if let Some((sr, sa)) = rs.iter().copied().find(|(_, a)| *a == Act::Store) {
+        let sr = RECT { top: sr.top + sc(4), bottom: sr.bottom - sc(4), ..sr };
+        crate::mac::wash(dc, sr, if hot(sa) { 0.08 } else { 0.0 }, sc(10));
+        let tile = RECT { left: sr.left + sc(10), top: (sr.top + sr.bottom) / 2 - sc(14), right: sr.left + sc(38), bottom: (sr.top + sr.bottom) / 2 + sc(14) };
+        fill(dc, tile, pal().accent, sc(14));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E719}", tile, white, DT_CENTER);
+        SelectObject(dc, f_semi);
+        text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店"), RECT { left: sr.left + sc(50), top: sr.top, right: sr.right - sc(30), bottom: (sr.top + sr.bottom) / 2 + sc(1) }, pal().text, DT_LEFT);
+        SelectObject(dc, f_small);
+        text(dc, t!("Фишки от сообщества", "Features from the community", ja: "コミュニティ製の機能", pt: "Recursos da comunidade", zh: "社区制作的功能"), RECT { left: sr.left + sc(50), top: (sr.top + sr.bottom) / 2 - sc(1), right: sr.right - sc(30), bottom: sr.bottom }, pal().dim, DT_LEFT);
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E76C}", RECT { left: sr.right - sc(30), right: sr.right - sc(8), ..sr }, pal().dim, DT_CENTER);
+    }
+    let f = filtered();
+    SelectObject(dc, f_txt);
+    if f.is_empty() {
+        let msg = if q.is_empty() { t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有") } else { t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用") };
+        text(dc, msg, r(24, list_y() + 4, w - 24, list_y() + 40), pal().dim, DT_LEFT);
+    }
+    // quick access: the favourites as tiles, a hairline under them
+    if fav_on() {
+        let names: Vec<(String, Vec<u16>)> = { let a = APPS.lock().unwrap(); rs.iter().filter_map(|(_, x)| if let Act::Fav(i) = x { a.get(*i).map(|e| (e.name.clone(), e.path.clone())) } else { None }).collect() };
+        let mut n = 0;
+        for (rc, a) in &rs {
+            let Act::Fav(_) = *a else { continue };
+            let Some(app) = names.get(n) else { break };
+            n += 1;
+            crate::mac::wash(dc, *rc, if hot(*a) { 0.09 } else { 0.0 }, sc(14));
+            let ic = ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| { let t = lnk_target(&app.1); lnk_icon(&app.1, &t) }));
+            let sz = sc(44);
+            let ix = (rc.left + rc.right - sz) / 2;
+            if !ic.is_null() {
+                crate::mac::draw_icon(dc, ic, ix as f32, (rc.top + sc(10)) as f32, sz as f32, 0.0);
+            }
+            SelectObject(dc, f_small);
+            text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(58), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER | DT_END_ELLIPSIS);
+        }
+        let y = fav_y() + fav_h() - 3;
+        fill(dc, r(20, y, w - 20, y + 1), line, 0);
+    }
+    let lead = q.is_empty() && fav_on(); // nothing typed: the favourites lead, no row is lit
+    // the recent apps lead the list: a caption says which part is on top, a hairline closes it
+    let seg = SEG.get();
+    let top = SCROLL.get();
+    if cap_h() > 0 && !f.is_empty() {
+        let cap = if top < seg.at {
+            t!("Закреплённые", "Pinned")
+        } else if top < seg.at + seg.n {
+            t!("Недавние", "Recent")
+        } else {
+            t!("Все приложения", "All apps")
+        };
+        SelectObject(dc, f_small);
+        text(dc, cap, r(24, list_y() - cap_h() + 4, w - 24, list_y() - 2), pal().dim, DT_LEFT);
+    }
+    // the places and tools at the right: a symbol and a name, lit under the pointer
+    if links_on() {
+        let side = w - SIDE_W;
+        let f_link = CreateFontW(-sc(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::icon_face()).as_ptr());
+        fill(dc, r(side - 5, fav_y() + fav_h() + 12, side - 4, h - 64 - 12), line, 0);
+        for (rc, a) in &rs {
+            let Act::Link(i) = *a else { continue };
+            let Some(&(glyph, en, ru, _)) = i18n::style::START_LINKS.get(i as usize) else { continue };
+            let rc = RECT { top: rc.top + sc(1), bottom: rc.bottom - sc(1), ..*rc };
+            crate::mac::wash(dc, rc, if hot(*a) { 0.08 } else { 0.0 }, sc(8));
+            SelectObject(dc, f_link);
+            text(dc, glyph, RECT { left: rc.left + sc(6), right: rc.left + sc(28), ..rc }, if hot(*a) { pal().text } else { mix(pal().text, pal().dim, 0.6) }, DT_CENTER);
+            SelectObject(dc, f_small);
+            text(dc, t!(ru, en), RECT { left: rc.left + sc(34), right: rc.right - sc(4), ..rc }, if hot(*a) { pal().text } else { mix(pal().text, pal().dim, 0.25) }, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        SelectObject(dc, f_txt);
+        DeleteObject(f_link);
+    }
+    let apps = APPS.lock().unwrap();
+    let open_group = OPEN_GROUP.lock().unwrap().clone();
+    for (rc, a) in &rs {
+        let Act::App(i) = *a else { continue };
+        let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+        if q.is_empty() && i > top && (i == seg.at || i == seg.at + seg.n) {
+            fill(dc, RECT { left: rc.left + sc(10), top: rc.top, right: rc.right - sc(10), bottom: rc.top + sc(1).max(1) }, line, 0);
+        }
+        let fresh = q.is_empty() && i >= seg.at && i < seg.at + seg.new; // installed lately, not opened yet
+        let rc = RECT { top: rc.top + sc(2), bottom: rc.bottom - sc(2), ..*rc };
+        let chosen = i == sel && !lead;
+        let pulse = JUST.with_borrow(|j| {
+            let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
+            if age < 1.0 && !j.0.is_empty() && app.path == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
+        });
+        if pulse > 0.0 {
+            BUSY.set(true);
+        }
+        if chosen {
+            fill(dc, rc, mix(pal().accent, white, 0.25 * pulse), sc(12));
+        } else {
+            crate::mac::wash(dc, rc, if hot(*a) { 0.07 } else { 0.0 } + 0.2 * pulse, sc(12));
+        }
+        let ink = |c: u32| if chosen { white } else { c };
+        let id = app.path_str.as_str();
+        let icon = RECT { left: rc.left + sc(10), top: (rc.top + rc.bottom) / 2 - sc(12), right: rc.left + sc(34), bottom: (rc.top + rc.bottom) / 2 + sc(12) };
+        if let Some(folder) = id.strip_prefix(GROUP) {
+            // a Start menu folder: a folder glyph that turns when it is open
+            SelectObject(dc, f_glyph);
+            text(dc, if folder == open_group { "\u{E838}" } else { "\u{E8B7}" }, icon, ink(mix(pal().accent, white, 0.15)), DT_CENTER);
+        } else {
+            let ic = ICONS.with_borrow_mut(|m| {
+                *m.entry(app.path.clone()).or_insert_with(|| {
+                    let t = lnk_target(&app.path);
+                    lnk_icon(&app.path, &t)
+                })
+            });
+            if !ic.is_null() {
+                crate::mac::draw_icon(dc, ic, icon.left as f32, icon.top as f32, sc(24) as f32, 0.0);
+            }
+        }
+        // at the right: what Enter does, or that the app is new; the name has the rest of the row
+        let kind = if chosen && !q.is_empty() { "↵" } else if fresh { t!("Новое", "New") } else { "" };
+        let tag = if kind.is_empty() { sc(14) } else { sc(58) };
+        SelectObject(dc, f_txt);
+        text(dc, &app.name, RECT { left: rc.left + sc(46), top: rc.top, right: rc.right - tag, bottom: rc.bottom }, ink(pal().text), DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, f_small);
+        text(dc, kind, RECT { left: rc.right - tag, top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, if chosen { mix(white, pal().accent, 0.25) } else if fresh { pal().accent } else { pal().dim }, DT_RIGHT);
+    }
+    drop(apps);
+    // the foot: who is signed in (or a note), and the power buttons, quiet until pointed at
+    fill(dc, r(0, h - 64, w, h - 63), line, 0);
+    let update = update_at_power();
+    for (rc, a) in &rs {
+        let Act::Power(p) = *a else { continue };
+        let armed = CONFIRM.get() == p as i32;
+        if armed {
+            fill(dc, *rc, BAD, sc(10));
+        } else {
+            crate::mac::wash(dc, *rc, if hot(*a) { 0.1 } else { 0.0 }, sc(10));
+        }
+        SelectObject(dc, f_glyph);
+        text(dc, power_face(p).0, *rc, if armed { white } else if hot(*a) { pal().text } else { pal().dim }, DT_CENTER);
+        if update && matches!(p, 2 | 3) && !armed {
+            // a Windows update waits for this button: a dot in the accent at its corner
+            let d = sc(6) as f32;
+            crate::mac::fill_round(dc, rc.right as f32 - sc(9) as f32 - d, rc.top as f32 + sc(7) as f32, d, d, d / 2.0, pal().accent, 1.0);
+        }
+    }
+    SelectObject(dc, f_small);
+    let note = NOTE.with_borrow(|n| n.clone());
+    let hint = match CONFIRM.get() {
+        2 if update => t!("Нажмите ещё раз: обновить и перезагрузить", "Click again to update and restart").to_string(),
+        3 if update => t!("Нажмите ещё раз: обновить и выключить", "Click again to update and shut down").to_string(),
+        2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
+        3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
+        _ if !note.is_empty() => note,
+        // the buttons are bare icons: the one under the pointer says what it does
+        _ => match rs.iter().find_map(|(_, a)| if let Act::Power(p) = *a { hot(*a).then_some(p) } else { None }) {
+            Some(2) if update => t!("Обновить и перезагрузить", "Update and restart").to_string(),
+            Some(3) if update => t!("Обновить и выключить", "Update and shut down").to_string(),
+            Some(p) => power_face(p).1.to_string(),
+            None => String::new(),
+        },
+    };
+    // who is signed in: the account's picture (a plain disc without one) and its name; a click opens the account's
+    // page. A hint (what a power button does, a note) takes the name's place while there is one.
+    let me = rs.iter().copied().find(|(_, a)| matches!(a, Act::Settings(_)));
+    if let Some((rc, a)) = me {
+        crate::mac::wash(dc, rc, if hot(a) && hint.is_empty() { 0.08 } else { 0.0 }, sc(12));
+    }
+    let (ax, ay, d) = (sc(20), sc(h - 32) - sc(14), sc(28));
+    if !crate::mac::draw_avatar(dc, ax as f32, ay as f32, d as f32) {
+        crate::mac::fill_round(dc, ax as f32, ay as f32, d as f32, d as f32, d as f32 / 2.0, pal().text, 0.12);
+        SelectObject(dc, f_gs);
+        text(dc, "\u{E77B}", RECT { left: ax, top: ay, right: ax + d, bottom: ay + d }, pal().dim, DT_CENTER);
+    }
+    let named = hint.is_empty();
+    SelectObject(dc, if named { f_txt } else { f_small });
+    let who = if named { crate::mac::user_name() } else { hint };
+    text(dc, &who, r(58, h - 52, w - 16 - 44 * power_order().len() as i32 - 8, h - 12), if named { pal().text } else { pal().dim }, DT_LEFT | DT_END_ELLIPSIS);
+}
+
+/// The menu rows of the macOS style: plain text on the glass; the row under the pointer filled in the system blue with
+/// white text (at once, as on a Mac), a check mark in front of the current choice, shortcuts in grey at the right.
+unsafe fn mac_menu_rows(dc: HDC, rs: &[(RECT, Act)], hot: &dyn Fn(Act) -> bool, [f_txt, f_small, f_gs]: [HFONT; 3]) {
+    MITEMS.with_borrow(|items| {
+        let checks = items.iter().any(|it| it.on);
+        for (rc, a) in rs.iter() {
+            let Act::Menu(i) = *a else { continue };
+            let it = &items[i as usize];
+            let rc = RECT { left: rc.left, right: rc.right, top: rc.top + sc(1), bottom: rc.bottom - sc(1) };
+            if it.sep {
+                fill(dc, RECT { left: rc.left + sc(8), top: rc.top - sc(5), right: rc.right - sc(8), bottom: rc.top - sc(5) + sc(1).max(1) }, crate::mac::hair(), 0);
+            }
+            let lit = hot(*a) || hot(Act::MenuClose(i));
+            if lit {
+                fill(dc, rc, if it.danger { BAD } else { pal().accent }, sc(10));
+            }
+            let ink = |c: u32| if lit { rgb(255, 255, 255) } else { c };
+            let mut lx = rc.left + if checks { sc(26) } else { sc(12) };
+            if it.on {
+                SelectObject(dc, f_gs);
+                text(dc, "\u{E73E}", RECT { left: rc.left + sc(6), right: rc.left + sc(24), ..rc }, ink(pal().text), DT_CENTER);
+            }
+            if !it.icon.is_null() {
+                crate::mac::draw_icon(dc, it.icon, lx as f32, ((rc.top + rc.bottom) / 2 - sc(8)) as f32, sc(16) as f32, 0.0);
+                lx += sc(24);
+            }
+            let mut rx = rc.right - sc(12);
+            if let Some(&(xr, xa)) = rs.iter().find(|(_, b)| *b == Act::MenuClose(i)) {
+                if lit {
+                    SelectObject(dc, f_gs);
+                    text(dc, "\u{E711}", xr, if hot(xa) { rgb(255, 255, 255) } else { mix(rgb(255, 255, 255), pal().accent, 0.35) }, DT_CENTER);
+                }
+                rx = xr.left - sc(6);
+            }
+            SelectObject(dc, f_small);
+            if !it.hint.is_empty() {
+                text(dc, &it.hint, RECT { left: lx, right: rx, ..rc }, if lit { mix(rgb(255, 255, 255), pal().accent, 0.25) } else { pal().dim }, DT_RIGHT);
+            }
+            SelectObject(dc, f_txt);
+            let col = if it.danger { BAD } else { pal().text };
+            text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..rc }, ink(col), DT_LEFT);
+        }
+    });
+}
+
 /// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
+/// What the nine tiles show now: the Wi-Fi signal (-1: not connected), which are switched on, and of each its icon,
+/// name and state line.
+unsafe fn tile_faces() -> (i32, [bool; TILES as usize], [(&'static str, String, String); TILES as usize]) {
+    let q = WIFI.get();
+    let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
+    let wsub = match (q >= 0, ssid) {
+        (true, Some(s)) => s,
+        (true, None) => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線").into(),
+        _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выключен", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").into(),
+        _ => t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into(),
+    };
+    let QuickState { access: acc, saver: eco, night_light: night } = QUICK_CACHE.get();
+    let (bt, air) = (crate::quick::bluetooth(), crate::quick::airplane());
+    let onoff = |b: Option<bool>| match b {
+        Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟").to_string(),
+        Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").to_string(),
+        None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无", es: "Ninguno", de: "Keine", fr: "Aucun", tr: "Yok", tw: "無").to_string(),
+    };
+    let hot = crate::quick::hotspot();
+    let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
+    let tiles = [
+        ("\u{E701}", "Wi‑Fi".to_string(), wsub),
+        ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙", tw: "藍牙").to_string(), onoff(bt)),
+        ("\u{E709}", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式", es: "Modo avión", de: "Flugzeugmodus", fr: "Mode avion", tr: "Uçak modu", tw: "飛航模式").to_string(), onoff(air)),
+        ("\u{E776}", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能", es: "Accesibilidad", de: "Barrierefreiheit", fr: "Accessibilité", tr: "Erişilebilirlik", tw: "協助工具").to_string(), onoff(Some(acc))),
+        ("\u{E945}", t!("Экономия энергии", "Energy saver", ja: "省エネ", pt: "Economia de energia", zh: "节能模式", es: "Modo ahorro", de: "Energiesparmodus", fr: "Économiseur d’énergie", tr: "Enerji tasarrufu", tw: "省電模式").to_string(), onoff(Some(eco))),
+        ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas ao vivo", zh: "实时字幕", es: "Subtítulos", de: "Live-Untertitel", fr: "Sous-titres en direct", tr: "Canlı altyazılar", tw: "即時字幕").to_string(), String::new()),
+        ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点", es: "Zona Wi-Fi", de: "Mobiler Hotspot", fr: "Point d’accès mobile", tr: "Mobil erişim noktası", tw: "行動熱點").to_string(), onoff(hot)),
+        ("\u{E708}", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式", es: "Luz nocturna", de: "Nachtlicht", fr: "Éclairage nocturne", tr: "Gece ışığı", tw: "夜間光線", ko: "야간 모드").to_string(), onoff(night)),
+        ("\u{E7F4}", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影", es: "Proyectar", de: "Projizieren", fr: "Projeter", tr: "Yansıt", tw: "投影").to_string(), String::new()),
+    ];
+    (q, states, tiles)
+}
+
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
+    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10 + SL_PCT_W), (rc.top + rc.bottom) / 2, sc(3));
     fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
     let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
     fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
@@ -1598,609 +1784,31 @@ unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
     fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
 }
 
-/// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
-unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
-    let light = style().light();
-    if light {
-        fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
+#[derive(Clone, Copy)]
+struct QuickState {
+    access: bool,
+    saver: bool,
+    night_light: Option<bool>,
+}
+
+impl QuickState {
+    fn read() -> Self {
+        use crate::quick;
+        Self {
+            access: quick::accessibility_on(),
+            saver: quick::energy_saver(),
+            night_light: quick::night_light(),
+        }
     }
-    fill(dc, rc, if light { mix(pal().bg, pal().line, 0.9) } else { mix(base, pal().text, 0.07) }, rad);
-    fill(dc, RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 }, base, rad - 2);
 }
 
-fn inset(rc: RECT, d: i32) -> RECT {
-    RECT { left: rc.left + d, top: rc.top + d, right: rc.right - d, bottom: rc.bottom - d }
-}
-
-unsafe fn paint(hw: HWND, k: Kind) {
-    let mut ps: PAINTSTRUCT = zeroed();
-    let wdc = BeginPaint(hw, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hw, &mut cr);
-    BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
-    fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
-    fill(dc, inset(cr, 1), pal().bg, sc(16));
-    winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_txt, f_small, f_glyph, f_title, f_big) = (font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600));
-    let (f_semi, f_head, f_gs, f_label) = (font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600));
-    let card = card();
-    let of = SelectObject(dc, f_txt);
-    let (w, h) = size(k);
-    let over = OVER.get();
-    let hot = |a: Act| over == Some(a);
-    // hover highlight that fades; the key is the element's position (flyout keys start at 1_000_000)
-    let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| glow(dc, rc.top * 4096 + rc.left + 1_000_000, hot(a), rc, from, to, rad);
-    let (vol, muted) = VOL.get();
-
+/// Corner radius of a panel of glass: menus are tighter, like a Mac's.
+fn glass_radius(k: Kind) -> i32 {
     match k {
-        Kind::Quick => {
-            let rs = rects(k);
-            let q = WIFI.get();
-            let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
-            let wsub = match (q >= 0, ssid) {
-                (true, Some(s)) => s,
-                (true, None) => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接").into(),
-                _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выключен", "Off", ja: "オフ", pt: "Desligado", zh: "关").into(),
-                _ => t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(),
-            };
-            let (bt, air, acc, eco) = (crate::quick::bluetooth(), crate::quick::airplane(), crate::quick::accessibility_on(), crate::quick::energy_saver());
-            let onoff = |b: Option<bool>| match b {
-                Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开").to_string(),
-                Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关").to_string(),
-                None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无").to_string(),
-            };
-            let (hot, night) = (crate::quick::hotspot(), crate::quick::night_light());
-            let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
-            let tiles = [
-                ("\u{E701}", "Wi‑Fi".to_string(), wsub),
-                ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙").to_string(), onoff(bt)),
-                ("\u{E709}", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式").to_string(), onoff(air)),
-                ("\u{E776}", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能").to_string(), onoff(Some(acc))),
-                ("\u{E945}", t!("Экономия энергии", "Energy saver", ja: "省エネ", pt: "Economia de energia", zh: "节能模式").to_string(), onoff(Some(eco))),
-                ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas ao vivo", zh: "实时字幕").to_string(), String::new()),
-                ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点").to_string(), onoff(hot)),
-                ("\u{E708}", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式").to_string(), onoff(night)),
-                ("\u{E7F4}", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影").to_string(), String::new()),
-            ];
-            let drawn = tiles_drawn();
-            let lifted = TILE_GRAB.get().filter(|&g| dragging(g)).map(|g| g.0 as usize);
-            // the dragged tile last, so it passes over the others
-            let mut ids: Vec<usize> = (0..tiles.len()).filter(|&i| Some(i) != lifted).collect();
-            ids.extend(lifted);
-            for i in ids {
-                let (glyph, label, sub) = &tiles[i];
-                let (tl, tt) = drawn[i];
-                let full = r(tl, tt, tl + 104, tt + 76);
-                if lifted == Some(i) {
-                    // lifted off the grid: a soft shadow under it
-                    fill(dc, RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(20));
-                }
-                let on = states[i];
-                let base = if on { mix(card, pal().accent, 0.12) } else { card };
-                surface(dc, full, base, sc(18));
-                g(Act::Tile(i as u8), inset(full, 1), base, mix(base, pal().text, 0.05), sc(16));
-                // the round icon badge: lit in the accent when on
-                let badge = r(tl + 12, tt + 12, tl + 44, tt + 44);
-                fill(dc, badge, if on { pal().accent } else { mix(card, pal().text, 0.08) }, sc(32));
-                let ink = if on { on_accent() } else { pal().text };
-                if i == 0 {
-                    // the same arcs as the bar: lit by the signal, a cross when not connected
-                    wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { pal().accent } else { card }, 0.55), if q < 0 { 1 } else { 0 });
-                } else {
-                    SelectObject(dc, f_glyph);
-                    text(dc, glyph, badge, ink, DT_CENTER);
-                }
-                if let Some(m) = more(i as u8) {
-                    let mr = r(tl + 66, tt + 8, tl + 96, tt + 38);
-                    g(m, mr, base, mix(base, pal().text, 0.1), sc(30));
-                    SelectObject(dc, f_gs);
-                    text(dc, "\u{E76C}", mr, pal().dim, DT_CENTER);
-                }
-                SelectObject(dc, f_label);
-                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 102, tt + 62), pal().text, DT_LEFT);
-                if !sub.is_empty() {
-                    SelectObject(dc, f_small);
-                    text(dc, sub, r(tl + 12, tt + 61, tl + 100, tt + 75), pal().dim, DT_LEFT);
-                }
-            }
-            // sliders sit together on one card
-            let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
-            let mut y = SL_TOP;
-            let b = BRIGHT.load(Relaxed);
-            if b >= 0 {
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E706}", r(24, y, 60, y + 40), mix(pal().dim, pal().text, 0.5), DT_CENTER);
-                track(dc, rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, b as f32 / 100.0);
-                y += 44;
-            }
-            g(Act::Mute, r(24, y + 2, 60, y + 38), card, mix(card, pal().text, 0.08), sc(36));
-            SelectObject(dc, f_glyph);
-            text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-            track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
-            // the player: what plays now, previous / play-pause / next
-            let mc = media_card(w);
-            surface(dc, mc, card, sc(18));
-            let m = crate::quick::MEDIA.lock().unwrap().clone();
-            let tr = RECT { left: mc.left + sc(14), top: mc.top + sc(9), right: mc.right - sc(16 + 40 * 3 + 4), bottom: mc.top + sc(29) };
-            SelectObject(dc, f_semi);
-            match &m {
-                Some(m) => {
-                    text(dc, if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题") } else { m.title.as_str() }, tr, pal().text, DT_LEFT | DT_END_ELLIPSIS);
-                    SelectObject(dc, f_small);
-                    text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(18), ..tr }, pal().dim, DT_LEFT | DT_END_ELLIPSIS);
-                }
-                None => text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada em reprodução", zh: "没有正在播放的内容"), RECT { bottom: mc.bottom - sc(9), ..tr }, pal().dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE),
-            }
-            SelectObject(dc, f_glyph);
-            for (rc, a) in rs.iter().filter(|(_, a)| matches!(a, Act::Media(_))) {
-                let Act::Media(j) = *a else { continue };
-                if m.is_some() {
-                    g(*a, *rc, card, mix(card, pal().text, 0.08), sc(36));
-                }
-                let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if m.as_ref().is_some_and(|m| m.playing) => "\u{E769}", _ => "\u{E768}" };
-                text(dc, glyph, *rc, if m.is_some() { pal().text } else { pal().dim }, DT_CENTER);
-            }
-            // footer: the battery in a pill, the settings gear in a circle
-            let (pct, ac) = BAT.get();
-            if pct >= 0 {
-                let pill = r(16, h - 48, 102, h - 12);
-                surface(dc, pill, card, sc(36));
-                SelectObject(dc, f_glyph);
-                text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(26, h - 48, 50, h - 12), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
-                SelectObject(dc, f_semi);
-                text(dc, &format!("{pct}%"), r(54, h - 48, 98, h - 12), pal().text, DT_LEFT);
-            }
-            let gear = r(w - 54, h - 50, w - 14, h - 10);
-            surface(dc, gear, card, sc(40));
-            g(Act::Settings("ms-settings:"), inset(gear, 1), card, mix(card, pal().text, 0.08), sc(38));
-            SelectObject(dc, f_glyph);
-            text(dc, "\u{E713}", gear, pal().text, DT_CENTER);
-        }
-        Kind::Cal => {
-            let (y, m) = CAL.get();
-            SelectObject(dc, f_title);
-            text(dc, &month_title(y, m), r(16, 10, w - 100, 42), pal().text, DT_LEFT);
-            SelectObject(dc, f_glyph);
-            text(dc, "\u{E70E}", r(w - 84, 10, w - 52, 42), pal().text, DT_CENTER);
-            text(dc, "\u{E70D}", r(w - 48, 10, w - 16, 42), pal().text, DT_CENTER);
-            SelectObject(dc, f_small);
-            for (i, d) in weekday_initials().iter().enumerate() {
-                text(dc, d, r(18 + 42 * i as i32, 54, 60 + 42 * i as i32, 78), pal().dim, DT_CENTER);
-            }
-            let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-            let yy = if m < 3 { y - 1 } else { y };
-            let first = ((yy + yy / 4 - yy / 100 + yy / 400 + t[m as usize - 1] + 1) % 7 + 6) % 7; // Monday = 0
-            let dim = match m {
-                2 => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 },
-                4 | 6 | 9 | 11 => 30,
-                _ => 31,
-            };
-            let mut now: SYSTEMTIME = zeroed();
-            GetLocalTime(&mut now);
-            SelectObject(dc, f_txt);
-            for d in 1..=dim {
-                let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-                let cell = r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row);
-                let today = now.wYear as i32 == y && now.wMonth as i32 == m && now.wDay as i32 == d;
-                if today {
-                    fill(dc, cell, pal().accent, sc(18));
-                }
-                text(dc, &d.to_string(), cell, if today { pal().bg } else { pal().text }, DT_CENTER);
-            }
-            // notifications
-            fill(dc, r(16, CAL_H - 2, w - 16, CAL_H - 1), pal().line, 0);
-            SelectObject(dc, f_semi);
-            text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知"), r(20, CAL_H + 6, w - 120, CAL_H + 34), pal().text, DT_LEFT);
-            let list = crate::notif::LIST.lock().unwrap().clone();
-            match list.as_deref() {
-                Some([_, ..]) => {
-                    let clear = r(w - 110, CAL_H + 6, w - 16, CAL_H + 34);
-                    g(Act::NoteClear, clear, pal().bg, pal().hover, sc(8));
-                    SelectObject(dc, f_small);
-                    text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除"), clear, pal().dim, DT_CENTER);
-                    for (i, n) in list.iter().flatten().take(crate::notif::ROWS).enumerate() {
-                        let top = CAL_H + 40 + 56 * i as i32;
-                        g(Act::NoteOpen(n.id), r(14, top, w - 14, top + 50), card, mix(card, pal().text, 0.06), sc(10));
-                        SelectObject(dc, f_label);
-                        text(dc, &n.app, r(24, top + 6, w - 56, top + 24), pal().text, DT_LEFT);
-                        SelectObject(dc, f_small);
-                        text(dc, &n.text, r(24, top + 26, w - 56, top + 44), pal().dim, DT_LEFT);
-                        let x = note_x(w, i as i32);
-                        g(Act::Note(n.id), x, card, mix(card, pal().text, 0.12), sc(14));
-                        SelectObject(dc, f_gs);
-                        text(dc, "\u{E711}", x, pal().dim, DT_CENTER);
-                    }
-                }
-                other => {
-                    SelectObject(dc, f_small);
-                    let msg = if other.is_some() { t!("Новых уведомлений нет", "No new notifications", ja: "新しい通知はありません", pt: "Nenhuma notificação nova", zh: "没有新通知") } else { t!("Windows не отдаёт уведомления", "Windows does not share notifications", ja: "Windows が通知を共有していません", pt: "O Windows não compartilha as notificações", zh: "Windows 未提供通知") };
-                    text(dc, msg, r(16, CAL_H + 72, w - 16, CAL_H + 100), pal().dim, DT_CENTER);
-                }
-            }
-        }
-        Kind::Wifi => {
-            let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0;
-            let state = net();
-            // header: the title, and a status line only when it says something the list does not
-            let note = NOTE.with_borrow(|n| n.clone());
-            let sub = if !note.is_empty() {
-                Some((note, pal().dim))
-            } else if NO_ACCESS.load(Relaxed) {
-                Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), pal().dim))
-            } else {
-                match state {
-                    Link::Wifi(_) => None,
-                    Link::NoInternet(_) => Some((t!("Подключено, но интернета нет", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet").to_string(), WARN)),
-                    Link::Cable => Some((t!("Интернет по кабелю", "Online over a cable", ja: "有線でオンライン", pt: "Online por cabo", zh: "有线联网").into(), pal().dim)),
-                    Link::Offline if on => Some((t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(), pal().dim)),
-                    Link::Offline => Some((t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭").into(), pal().dim)),
-                }
-            };
-            SelectObject(dc, f_title);
-            match &sub {
-                Some((s, c)) => {
-                    text(dc, "Wi‑Fi", r(18, 13, w - 76, 33), pal().text, DT_LEFT);
-                    SelectObject(dc, f_small);
-                    text(dc, s, r(18, 33, w - 76, 51), *c, DT_LEFT);
-                }
-                None => text(dc, "Wi‑Fi", r(18, 18, w - 76, 42), pal().text, DT_LEFT),
-            }
-            // switch: the track fades to the accent, a white knob glides across
-            let sw = r(w - 58, 18, w - 16, 42);
-            let ts = ease(hv(1_500_000, on));
-            let swh = sw.bottom - sw.top;
-            fill(dc, sw, mix(mix(card, pal().text, 0.18), pal().accent, ts), swh);
-            let kr = swh / 2 - sc(2);
-            let kx = sw.left + swh / 2 + ((sw.right - sw.left - swh) as f32 * ts) as i32;
-            let ky = (sw.top + sw.bottom) / 2;
-            fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 2 * kr);
-            let rs = rects(k);
-            let pass = PASS.with_borrow(|p| p.clone());
-            if let Some((i, p)) = pass {
-                let name = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone()).unwrap_or_default());
-                SelectObject(dc, f_txt);
-                text(dc, &tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码"), r(18, 62, w - 18, 84), pal().text, DT_LEFT);
-                fill(dc, r(16, 90, w - 16, 128), pal().accent, sc(10));
-                fill(dc, r(18, 92, w - 18, 126), card, sc(8));
-                let dots = "•".repeat(p.chars().count());
-                text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
-                // a blinking caret after the dots
-                if now_ms() / 530 % 2 == 0 {
-                    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let wd = wide(&dots);
-                    DrawTextW(dc, wd.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    let cx = sc(30) + tr.right - tr.left + sc(2);
-                    fill(dc, RECT { left: cx, top: sc(100), right: cx + sc(2), bottom: sc(118) }, pal().accent, 0);
-                }
-                BUSY.set(true);
-                SelectObject(dc, f_small);
-                text(dc, t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消"), r(18, 136, w - 18, 156), pal().dim, DT_LEFT);
-            } else {
-                let (rows, label, _) = wifi_rows();
-                let conn = CONN.with_borrow(|c| c.as_ref().map(|c| (c.q, c.phy, c.rx, c.tx)));
-                let joining = CONNECTING.with_borrow(|c| c.as_ref().map(|c| c.0.clone()));
-                let age = now_ms().saturating_sub(T0.get()) as f32;
-                let now = now_ms();
-                NETS.with_borrow(|nets| {
-                    if nets.is_empty() {
-                        SelectObject(dc, f_txt);
-                        text(dc, if on { t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Nenhuma rede por perto", zh: "附近没有网络") } else { t!("Включите Wi‑Fi, чтобы увидеть сети", "Turn Wi‑Fi on to see networks", ja: "ネットワークを表示するには Wi‑Fi をオンにしてください", pt: "Ative o Wi‑Fi para ver as redes", zh: "开启 Wi‑Fi 以查看网络") }, r(18, 70, w - 18, 110), pal().dim, DT_LEFT);
-                    }
-                    if let Some(ly) = label {
-                        SelectObject(dc, f_small);
-                        text(dc, t!("Другие сети", "Other networks", ja: "その他のネットワーク", pt: "Outras redes", zh: "其他网络"), r(20, ly + 2, w - 16, ly + 22), pal().dim, DT_LEFT);
-                    }
-                    // the connected network on its own card, the others together on one, split by hairlines
-                    let others: Vec<usize> = (0..nets.len()).filter(|&i| !nets[i].connected).collect();
-                    if let (Some(&a), Some(&b)) = (others.first(), others.last()) {
-                        surface(dc, r(12, rows[a].0, w - 12, rows[b].1), card, sc(14));
-                    }
-                    for (i, n) in nets.iter().enumerate() {
-                        let rc = rs[i].0;
-                        // rows fade in one after another when the panel opens
-                        let t = ease(((age - 40.0 * i as f32) / 220.0).clamp(0.0, 1.0));
-                        if t < 1.0 {
-                            BUSY.set(true);
-                        }
-                        let ink = |c: u32| mix(card, c, t);
-                        let busy = joining.as_deref() == Some(n.ssid.as_str());
-                        if n.connected {
-                            surface(dc, rc, card, sc(14));
-                        } else if others.last() != Some(&i) {
-                            fill(dc, RECT { left: rc.left + sc(48), top: rc.bottom - 1, right: rc.right - sc(14), bottom: rc.bottom }, mix(card, pal().text, 0.08), 0);
-                        }
-                        let open = hot(Act::Net(i)) || (n.connected && hot(Act::NetOff));
-                        g(Act::Net(i), RECT { left: rc.left + sc(4), top: rc.top + sc(4), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, card, mix(card, pal().text, 0.045), sc(10));
-                        // signal arcs; while joining they sweep up one after another
-                        let lit = if busy { BUSY.set(true); (now / 230 % 4) as i32 } else { arcs_lit(n.q) };
-                        let online = !matches!(state, Link::NoInternet(_));
-                        let cy = (rc.top + rc.bottom) / 2;
-                        let arc = if n.connected || busy { pal().accent } else { pal().text };
-                        wifi_glyph(dc, rc.left + sc(26), cy - sc(1), sc(16), lit, ink(arc), ink(mix(pal().dim, card, 0.55)), if n.connected && !online { 2 } else { 0 });
-                        let saved = n.profile.is_some();
-                        let (sub, sub_c) = if busy {
-                            (format!("{}{}", t!("Подключение", "Connecting", ja: "接続中", pt: "Conectando", zh: "正在连接"), &"...."[..(now / 400 % 4) as usize]), pal().accent)
-                        } else if n.connected {
-                            let q = conn.map(|c| c.0).unwrap_or(n.q);
-                            match conn {
-                                _ if !online => (t!("Подключено, без интернета", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet").into(), WARN),
-                                // under the pointer the line shows the link details instead
-                                Some((_, _, rx, tx)) if open => (format!("↓{rx} ↑{tx} {} · {}", t!("Мбит/с", "Mbps", ja: "Mbps", pt: "Mbps", zh: "Mbps"), auth_name(n.auth)), pal().dim),
-                                Some((_, phy, ..)) => (format!("{} · {phy} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), pal().dim),
-                                None => (format!("{} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), pal().dim),
-                            }
-                        } else if !n.secure {
-                            (t!("Открытая сеть", "Open network", ja: "オープン ネットワーク", pt: "Rede aberta", zh: "开放网络").into(), WARN)
-                        } else if saved {
-                            (t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存").into(), pal().dim)
-                        } else {
-                            (String::new(), pal().dim)
-                        };
-                        let right = rc.right - sc(118);
-                        SelectObject(dc, if n.connected { f_semi } else { f_txt });
-                        if sub.is_empty() {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), right, ..rc }, ink(pal().text), DT_LEFT);
-                        } else {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), top: cy - sc(19), right, bottom: cy + sc(1) }, ink(pal().text), DT_LEFT);
-                            SelectObject(dc, f_small);
-                            text(dc, &sub, RECT { left: rc.left + sc(48), top: cy, right, bottom: cy + sc(18) }, ink(sub_c), DT_LEFT);
-                        }
-                        if busy {
-                            // an indeterminate bar sliding along the row's bottom edge
-                            let (l, rr) = (rc.left + sc(48), rc.right - sc(16));
-                            let span = rr - l;
-                            let p = (now % 1300) as f32 / 1300.0;
-                            let a = l + ((span as f32) * (ease(p) * 1.3 - 0.3)) as i32;
-                            let b = a + span * 3 / 10;
-                            fill(dc, RECT { left: l, top: rc.bottom - sc(5), right: rr, bottom: rc.bottom - sc(3) }, mix(card, pal().accent, 0.18), sc(2));
-                            fill(dc, RECT { left: a.max(l), top: rc.bottom - sc(5), right: b.min(rr), bottom: rc.bottom - sc(3) }, pal().accent, sc(2));
-                        }
-                        if n.connected {
-                            if open {
-                                if let Some(&(ob, _)) = rs.iter().find(|(_, a)| *a == Act::NetOff) {
-                                    g(Act::NetOff, ob, card, mix(card, BAD, 0.14), ob.bottom - ob.top);
-                                    SelectObject(dc, f_semi);
-                                    text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接"), ob, if hot(Act::NetOff) { BAD } else { pal().dim }, DT_CENTER);
-                                }
-                            } else {
-                                SelectObject(dc, f_glyph);
-                                text(dc, "\u{E73E}", RECT { left: rc.right - sc(44), right: rc.right - sc(14), ..rc }, ink(pal().accent), DT_CENTER); // check mark
-                            }
-                        } else if open && !busy {
-                            SelectObject(dc, f_semi);
-                            let action = if saved || !n.secure { t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接") } else { t!("Ввести пароль", "Enter password", ja: "パスワードを入力", pt: "Digite a senha", zh: "输入密码") };
-                            text(dc, action, RECT { left: rc.right - sc(130), right: rc.right - sc(16), ..rc }, pal().accent, DT_RIGHT);
-                        } else if n.secure && !busy {
-                            SelectObject(dc, f_gs);
-                            text(dc, "\u{E72E}", RECT { left: rc.right - sc(42), right: rc.right - sc(14), ..rc }, ink(mix(pal().dim, card, 0.35)), DT_CENTER); // lock
-                        }
-                    }
-                });
-            }
-            if let Some(&(lr, la)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings(_))) {
-                g(la, lr, pal().bg, mix(pal().bg, pal().text, 0.05), sc(10));
-                SelectObject(dc, f_txt);
-                text(dc, t!("Параметры сети", "Network settings", ja: "ネットワーク設定", pt: "Configurações de rede", zh: "网络设置"), RECT { left: lr.left + sc(8), ..lr }, pal().accent, DT_LEFT);
-                SelectObject(dc, f_gs);
-                text(dc, "\u{E76C}", RECT { left: lr.right - sc(34), ..lr }, pal().dim, DT_CENTER); // chevron right
-            }
-            if let Some(&(vr, va)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings("ms-settings:network-vpn"))) {
-                g(va, vr, pal().bg, mix(pal().bg, pal().text, 0.05), sc(10));
-                SelectObject(dc, f_txt);
-                text(dc, "VPN", vr, pal().accent, DT_CENTER);
-            }
-            // the right-click menu unfolds downward from where it was opened
-            if let Some((ssid, mx, my, t0)) = CTX.with_borrow(|c| c.clone()) {
-                let items = ctx_items(&ssid);
-                let t = ease((now_ms().saturating_sub(t0) as f32 / 150.0).min(1.0));
-                if t < 1.0 {
-                    BUSY.set(true);
-                }
-                let full = sc(12 + CTX_ROW * items.len() as i32);
-                let mr = RECT { left: mx, top: my, right: mx + sc(CTX_W), bottom: my + (full as f32 * (0.4 + 0.6 * t)) as i32 };
-                fill(dc, RECT { left: mr.left - 1, top: mr.top + sc(2), right: mr.right + 1, bottom: mr.bottom + sc(4) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(14));
-                surface(dc, mr, card, sc(12));
-                for ((ir, a), (label, what)) in ctx_rects().iter().zip(&items) {
-                    if ir.bottom > mr.bottom - sc(4) {
-                        break; // still unfolding
-                    }
-                    g(*a, *ir, card, if *what == 2 { mix(card, BAD, 0.12) } else { mix(card, pal().text, 0.06) }, sc(8));
-                    SelectObject(dc, f_txt);
-                    text(dc, label, RECT { left: ir.left + sc(12), ..*ir }, if *what == 2 { BAD } else { pal().text }, DT_LEFT);
-                }
-            }
-        }
-        Kind::Menu => {
-            // header: the app's icon on an accent-tinted tile, its name, and what is open
-            MHEAD.with_borrow(|hd| {
-                if let Some((ic, glyph, title, sub)) = hd {
-                    let tile = r(14, 12, 48, 46);
-                    fill(dc, tile, mix(pal().bg, pal().accent, 0.16), sc(10));
-                    if !ic.is_null() {
-                        DrawIconEx(dc, tile.left + sc(5), tile.top + sc(5), *ic, sc(24), sc(24), 0, null_mut(), DI_NORMAL);
-                    } else {
-                        SelectObject(dc, f_glyph); // no app icon (Style, Language): the menu's own symbol
-                        text(dc, glyph, tile, pal().accent, DT_CENTER);
-                    }
-                    SelectObject(dc, f_title);
-                    text(dc, title, r(60, 10, w - 14, 32), pal().text, DT_LEFT);
-                    SelectObject(dc, f_small);
-                    text(dc, sub, r(60, 30, w - 14, 48), pal().dim, DT_LEFT);
-                    fill(dc, r(12, MHEAD_H + 4, w - 12, MHEAD_H + 5), pal().line, 0);
-                }
-            });
-            let rs = rects(k);
-            MITEMS.with_borrow(|items| {
-                for (rc, a) in rs.iter() {
-                    let Act::Menu(i) = *a else { continue };
-                    let it = &items[i as usize];
-                    if it.sep {
-                        fill(dc, RECT { left: rc.left + sc(6), top: rc.top - sc(5), right: rc.right - sc(6), bottom: rc.top - sc(5) + 1 }, pal().line, 0);
-                    }
-                    let col = if it.danger { BAD } else { pal().text };
-                    // the row stays lit while the pointer is on its ×
-                    let lit = hot(*a) || hot(Act::MenuClose(i));
-                    glow(dc, rc.top * 4096 + rc.left + 1_000_000, lit, *rc, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
-                    // plain text rows: a window's own icon is the only picture; the current choice gets an accent dot
-                    let mut lx = rc.left + sc(14);
-                    if !it.icon.is_null() {
-                        DrawIconEx(dc, lx, (rc.top + rc.bottom) / 2 - sc(8), it.icon, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
-                        lx += sc(26);
-                    }
-                    let mut rx = rc.right - sc(14);
-                    if let Some(&(xr, xa)) = rs.iter().find(|(_, b)| *b == Act::MenuClose(i)) {
-                        if lit {
-                            g(xa, xr, pal().hover, mix(pal().hover, BAD, 0.3), sc(6));
-                            SelectObject(dc, f_gs);
-                            text(dc, "\u{E711}", xr, if hot(xa) { BAD } else { pal().dim }, DT_CENTER);
-                        }
-                        rx = xr.left - sc(6);
-                    }
-                    if it.on {
-                        let (cy, d) = ((rc.top + rc.bottom) / 2, sc(4));
-                        fill(dc, RECT { left: rx - 2 * d, top: cy - d, right: rx, bottom: cy + d }, pal().accent, 2 * d);
-                        rx -= sc(18);
-                    }
-                    SelectObject(dc, f_small);
-                    if !it.hint.is_empty() {
-                        text(dc, &it.hint, RECT { left: lx, right: rx, ..*rc }, mix(pal().dim, pal().bg, 0.25), DT_RIGHT);
-                    }
-                    SelectObject(dc, f_txt);
-                    text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..*rc }, if it.on { pal().accent } else { col }, DT_LEFT);
-                }
-            });
-        }
-        Kind::Start => {
-            surface(dc, r(20, 20, w - 20, 56), card, sc(36));
-            SelectObject(dc, f_glyph);
-            text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
-            SelectObject(dc, f_txt);
-            let q = QUERY.with_borrow(|q| q.clone());
-            if q.is_empty() {
-                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 64, 56), pal().dim, DT_LEFT);
-            } else {
-                text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
-            }
-            // a still caret: shows where the typing goes (#235)
-            let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            if !q.is_empty() {
-                DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-            }
-            let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
-            fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
-            if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
-                g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { pal().dim }, DT_CENTER); // keyboard
-                SelectObject(dc, f_txt);
-            }
-            if let Some((sr, sa)) = rects(k).into_iter().find(|(_, a)| *a == Act::Store) {
-                let tint = mix(card, pal().accent, 0.16);
-                g(sa, sr, tint, mix(tint, pal().accent, 0.12), sc(12));
-                fill(dc, RECT { left: sr.left, top: sr.top + sc(12), right: sr.left + sc(3), bottom: sr.bottom - sc(12) }, pal().accent, sc(3));
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E719}", RECT { left: sr.left + sc(14), right: sr.left + sc(46), ..sr }, pal().accent, DT_CENTER); // shopping bag
-                SelectObject(dc, f_txt);
-                text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店"), RECT { left: sr.left + sc(56), top: sr.top + sc(6), right: sr.right - sc(40), bottom: sr.top + sc(28) }, pal().text, DT_LEFT);
-                SelectObject(dc, f_small);
-                text(dc, t!("Фишки от сообщества, проверенные модератором", "Features from the community, checked by a moderator", ja: "コミュニティ製の機能、モデレーター確認済み", pt: "Recursos da comunidade, verificados por um moderador", zh: "社区制作的功能，经审核员审核"), RECT { left: sr.left + sc(56), top: sr.top + sc(27), right: sr.right - sc(40), bottom: sr.bottom - sc(6) }, pal().dim, DT_LEFT);
-                SelectObject(dc, f_txt);
-                text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
-            }
-            let f = filtered();
-            if f.is_empty() {
-                if q.is_empty() {
-                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
-                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加"), r(24, list_y() + 30, w - 24, list_y() + 58), pal().dim, DT_LEFT);
-                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单"), r(24, list_y() + 58, w - 24, list_y() + 86), pal().dim, DT_LEFT);
-                } else {
-                    text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, list_y(), w - 24, list_y() + 40), pal().dim, DT_LEFT);
-                }
-            }
-            let rs = rects(k);
-            let apps = APPS.lock().unwrap();
-            for (rc, a) in &rs {
-                match *a {
-                    Act::App(i) => {
-                        // the list is reloaded on a background thread: an index from a moment ago may be gone
-                        let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
-                        // the row that was just pinned pulses in the accent colour for a moment
-                        let pulse = JUST.with_borrow(|j| {
-                            let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
-                            if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
-                        });
-                        let sel = i == SEL.get(); // what Enter opens
-                        if pulse > 0.0 || sel {
-                            BUSY.set(BUSY.get() || pulse > 0.0);
-                            fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
-                        }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
-                        if sel {
-                            fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
-                        }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        });
-                        let id = wstr(&app.1);
-                        let folder = id.strip_prefix(GROUP);
-                        if folder.is_some() {
-                            SelectObject(dc, f_glyph);
-                            text(dc, if folder == Some(OPEN_GROUP.lock().unwrap().as_str()) { "\u{E70D}" } else { "\u{E8B7}" }, RECT { left: rc.left + sc(8), right: rc.left + sc(44), ..*rc }, pal().accent, DT_CENTER);
-                            SelectObject(dc, f_txt);
-                        } else if !ic.is_null() {
-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
-                        }
-                        let store = wstr(&app.1).starts_with("shell:");
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
-                        SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
-                        text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
-                        SelectObject(dc, f_txt);
-                    }
-                    Act::Power(p) => {
-                        let armed = CONFIRM.get() == p as i32;
-                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, armed || hot(*a), *rc, pal().bg, if armed { BAD } else { pal().hover }, sc(8));
-                        SelectObject(dc, f_glyph);
-                        text(dc, ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize], *rc, pal().text, DT_CENTER);
-                    }
-                    _ => {}
-                }
-            }
-            SelectObject(dc, f_small);
-            let note = NOTE.with_borrow(|n| n.clone());
-            let hint = match CONFIRM.get() {
-                2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
-                3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
-                _ if !note.is_empty() => note,
-                _ => std::env::var("USERNAME").unwrap_or_default(),
-            };
-            text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
-        }
+        Kind::Menu => sc(12),
+        Kind::Quick => sc(28), // rounder: what is in it is capsules and circles
+        _ => sc(20),
     }
-
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
-        DeleteObject(f);
-    }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
-    } else {
-        KillTimer(hw, 2);
-    }
-    EndPaint(hw, &ps);
 }
 
 // ---------- window proc ----------
@@ -2216,12 +1824,40 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
+        READS_READY => deliver_reads(hw, k),
+        WIFI_CHANGED if matches!(k, Kind::Quick | Kind::Wifi) => networks_changed(),
+        BRIGHTNESS_CHANGED if k == Kind::Quick => {
+            BRIGHT_READ.with_borrow_mut(|slot| {
+                slot.invalidate();
+                slot.requested = true;
+            });
+            deliver_reads(hw, k);
+        }
+        RADIOS_CHANGED if k == Kind::Quick => {
+            resize_state_panel(hw, k);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
+        WM_APP_ICON => {
+            if !ICON_WAIT.replace(true) {
+                SetTimer(hw, ICON_TIMER, 60, None);
+            }
+        }
+        WM_TIMER if wp == ICON_TIMER => {
+            KillTimer(hw, ICON_TIMER);
+            ICON_WAIT.set(false);
+            if drain_ready_icons() {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_APP_APPS => {
+            InvalidateRect(hw, null(), 0);
+        }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
-            if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
+            if k == Kind::Start && OPEN_PIN_GROUP.get().is_none() && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
                 SetTimer(hw, 6, 150, None);
             } else {
                 DEACT.set((Some(k), now_ms()));
@@ -2240,26 +1876,59 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER if wp == 2 => {
             InvalidateRect(hw, null(), 0);
         }
+        WM_TIMER if wp == CARET_TIMER_ID => {
+            CARET_ON.set(!CARET_ON.get());
+            InvalidateRect(hw, null(), 0);
+        }
         WM_TIMER => {
             if k == Kind::Cal {
                 crate::notif::refresh();
             }
+            if k == Kind::Quick {
+                QUICK_READ.with_borrow_mut(|slot| slot.requested = true);
+            }
             if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
-                read_nets();
-                let (w, h) = (sc(size(k).0), sc(size(k).1));
-                // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
-                let (x, _) = FIN.get();
-                let y = pop_y(h);
-                FIN.set((x, y));
-                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+                NET_READ.with_borrow_mut(|slot| slot.requested = true);
+            }
+            if matches!(k, Kind::Quick | Kind::Wifi) {
+                deliver_reads(hw, k);
             }
             InvalidateRect(hw, null(), 0);
         }
+        WM_CAPTURECHANGED => {
+            end_group_rename_drag();
+            cancel_pin_drag(false);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_MOUSEMOVE => {
+            handle_group_rename_move(hw, wp, x);
             if let Some((t, down, _)) = TILE_GRAB.get() {
                 TILE_GRAB.set(Some((t, down, (x, y))));
                 InvalidateRect(hw, null(), 0);
+            }
+            if let Some(mut d) = PIN_DRAG.get() {
+                if (wp & 1) == 0 /* MK_LBUTTON */ {
+                    PIN_DRAG.set(None);
+                    if d.active {
+                        finish_pin_drag(hw, d, x, y);
+                    }
+                } else {
+                    d.cur = (x, y);
+                    let started = !d.active && drag_crossed(d.down, d.cur);
+                    if started {
+                        d.active = true;
+                    }
+                    if d.active {
+                        live_pin_drag(&mut d);
+                    }
+                    PIN_DRAG.set(Some(d));
+                    if started {
+                        SetCapture(hw); // after PIN_DRAG.set so synchronous WM_CAPTURECHANGED is never overwritten
+                    }
+                    if d.active {
+                        InvalidateRect(hw, null(), 0);
+                    }
+                }
             }
             if DRAG.get() != 0 {
                 let want = if DRAG.get() == 1 { Act::VolSlide } else { Act::BrightSlide };
@@ -2267,9 +1936,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     slide(a, x, rc);
                 }
             }
-            let o = act_at(k, x, y).map(|a| a.1);
-            if OVER.replace(o) != o || DRAG.get() != 0 {
+            if DRAG.get() != 0 {
                 InvalidateRect(hw, null(), 0);
+            } else if !PIN_DRAG.get().is_some_and(|d| d.active) && now_ms().saturating_sub(T0.get()) >= 220 {
+                let o = act_at(k, x, y).map(|a| a.1);
+                if OVER.replace(o) != o {
+                    InvalidateRect(hw, null(), 0);
+                }
             }
         }
         WM_LBUTTONDOWN => {
@@ -2281,6 +1954,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if let Act::Tile(i) = a {
                     TILE_GRAB.set(Some((i, (x, y), (x, y))));
                     SetCapture(hw);
+                } else if let Act::PinItem(idx) = a {
+                    PIN_DRAG.set(Some(PinDrag { src: PinDragSrc::Top(idx), down: (x, y), cur: (x, y), active: false, dirty: false }));
+                } else if let Act::PinGroupMember(member) = a {
+                    commit_group_rename(hw);
+                    if let Some(og) = OPEN_PIN_GROUP.get() {
+                        PIN_DRAG.set(Some(PinDrag { src: PinDragSrc::Member { group: og.idx, member }, down: (x, y), cur: (x, y), active: false, dirty: false }));
+                    }
                 } else {
                     run_act(a, rc, x);
                 }
@@ -2292,6 +1972,37 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONUP => {
             match (k, act_at(k, x, y)) {
                 (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::Fav(ai)))) => app_menu_of(hw, ai, x, y), // a tile has the menu of its app
+                (Kind::Start, Some((_, Act::PinItem(idx)))) => {
+                    let path = lock_pins().items.get(idx).and_then(|it| match it {
+                        crate::start_pins::StartItem::App(p) => Some(p.clone()),
+                        crate::start_pins::StartItem::Group { .. } => None,
+                    });
+                    if let Some(path) = path {
+                        app_menu_path(hw, &path, x, y);
+                    }
+                }
+                (Kind::Start, Some((_, Act::PinGroupBackdrop))) => {
+                    close_pin_group(hw, true);
+                }
+                (Kind::Start, Some((_, Act::PinGroupMember(m)))) => {
+                    commit_group_rename(hw);
+                    let path = OPEN_PIN_GROUP.get().and_then(|og| {
+                        lock_pins().items.get(og.idx).and_then(|it| match it {
+                            crate::start_pins::StartItem::Group { apps, .. } => apps.get(m).cloned(),
+                            _ => None,
+                        })
+                    });
+                    if let Some(path) = path {
+                        app_menu_path(hw, &path, x, y);
+                    }
+                }
+                (Kind::Start, Some((_, Act::Power(1)))) => {
+                    let mut at = POINT { x, y };
+                    ClientToScreen(hw, &mut at);
+                    crate::sleep_menu(if vert() { at.y } else { at.x });
+                    return 0;
+                }
                 (Kind::Start, Some((_, Act::Power(2)))) => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
@@ -2320,13 +2031,18 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_LBUTTONUP => {
+            end_group_rename_drag();
+            if let Some(d) = PIN_DRAG.take() {
+                finish_pin_drag(hw, d, x, y);
+            }
             if let Some(g) = TILE_GRAB.take() {
                 ReleaseCapture();
                 match tile_under(x, y) {
                     // not moved: a click (a drag that came back to its own place does nothing)
                     Some(i) if i == g.0 && !dragging((g.0, g.1, (x, y))) => {
-                        let (l, t) = tile_at(i);
-                        run_act(Act::Tile(i), r(l, t, l + 104, t + 76), x);
+                        if let Some(rc) = tile_rect(i) {
+                            run_act(Act::Tile(i), rc, x);
+                        }
                     }
                     Some(i) if i != g.0 => set_order(moved(order(), g.0, i)),
                     _ => {}
@@ -2339,44 +2055,93 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if d != 0 {
                 ReleaseCapture();
                 if d == 2 {
-                    set_brightness(BRIGHT.load(Relaxed));
+                    set_brightness(BRIGHT.get());
                 }
             }
         }
         WM_MOUSEWHEEL => {
-            let up = (wp >> 16) as i16 > 0;
-            match k {
-                Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(start_rows())) }),
-                _ => {}
+            if k == Kind::Start {
+                let up = (wp >> 16) as i16 > 0;
+                if crate::mac() {
+                    let st = if grid() { GRID_COLS } else { 2 };
+                    SCROLL.set(if up { SCROLL.get().saturating_sub(st) } else { (SCROLL.get() + st).min(scroll_max()) });
+                    InvalidateRect(hw, null(), 0);
+                } else if OPEN_PIN_GROUP.get().is_some() {
+                    if scroll_pin_group(up) {
+                        InvalidateRect(hw, null(), 0);
+                    }
+                } else {
+                    let max_y = max_scroll_y(start_layout(size(Kind::Start).0).content_h);
+                    let cur = SCROLL_Y.get();
+                    SCROLL_Y.set(if up { (cur - WHEEL_STEP).max(0) } else { (cur + WHEEL_STEP).min(max_y) });
+                    clear_tile_glide();
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
+        }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            if k == Kind::Cal && REM_TEXT.with_borrow(|t| !t.is_empty()) {
+                REM_TEXT.set(String::new()); // Esc clears the field first, the next one closes
+            } else if k == Kind::Start && OPEN_PIN_GROUP.get().is_some() {
+                close_pin_group(hw, false); // Esc closes the group pop-up (and cancels any rename)
+            } else if CTX.with_borrow(|c| c.is_some()) {
+                CTX.set(None);
+            } else if PASS.with_borrow(|p| p.is_some()) {
+                PASS.set(None);
+            } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
+                QUERY.set(String::new()); // Esc clears the search first, the next one closes
+                QUERY_GEN.set(QUERY_GEN.get().wrapping_add(1));
+                SCROLL.set(0);
+                SCROLL_Y.set(0);
+                SEL.set(0);
+            } else {
+                close();
+                return 0;
             }
             InvalidateRect(hw, null(), 0);
+            repaint_bar();
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
-            // arrows move the row Enter opens; the list scrolls to keep it in view
+        WM_KEYDOWN if k == Kind::Start && GROUP_RENAME.with_borrow(|r| r.is_some()) => {
+            if handle_group_rename_key(hw, wp) {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_KEYDOWN if k == Kind::Start && !crate::mac() && OPEN_PIN_GROUP.get().is_some() && matches!(wp as u16, VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT) => {
+            if move_pin_group_sel(wp) {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_KEYDOWN if k == Kind::Start && !crate::mac() && matches!(wp as u16, VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT) => {
+            if move_start_sel(size(Kind::Start).0, wp) {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_KEYDOWN if k == Kind::Start && crate::mac() && (wp == VK_DOWN as usize || wp == VK_UP as usize || grid() && (wp == VK_LEFT as usize || wp == VK_RIGHT as usize)) => {
+            // arrows move the row (the tile) Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
             if n > 0 {
-                let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
+                let st = if wp == VK_DOWN as usize || wp == VK_UP as usize { start_step() } else { 1 };
+                let s = if wp == VK_DOWN as usize || wp == VK_RIGHT as usize { (SEL.get() + st).min(n - 1) } else { SEL.get().saturating_sub(st) };
                 SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(start_rows())));
+                let row = s - s % start_step(); // the grid scrolls by whole rows
+                SCROLL.set(SCROLL.get().min(row).max((row + start_step()).saturating_sub(start_rows())));
                 InvalidateRect(hw, null(), 0);
             }
         }
         WM_CHAR => {
             let c = wp as u32;
             if c == 27 {
-                if CTX.with_borrow(|c| c.is_some()) {
-                    CTX.set(None);
-                } else if PASS.with_borrow(|p| p.is_some()) {
-                    PASS.set(None);
-                } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
-                    QUERY.set(String::new()); // Esc clears the search first, the next one closes
-                    SCROLL.set(0);
-                    SEL.set(0);
-                } else {
-                    close();
-                    return 0;
+                return 0; // handled in WM_KEYDOWN(VK_ESCAPE)
+            } else if k == Kind::Cal {
+                // typing in the calendar goes to the reminder field
+                REM_PAST.set(false);
+                match c {
+                    13 => rem_commit(),
+                    8 => _ = REM_TEXT.with_borrow_mut(|t| t.pop()),
+                    _ => if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) { REM_TEXT.with_borrow_mut(|t| if t.chars().count() < 80 { t.push(ch) }) },
                 }
+            } else if k == Kind::Start && GROUP_RENAME.with_borrow(|r| r.is_some()) {
+                handle_group_rename_char(hw, c);
             } else if k == Kind::Wifi && PASS.with_borrow(|p| p.is_some()) {
                 if c == 13 {
                     if let Some((i, p)) = PASS.take() {
@@ -2401,19 +2166,27 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     hit
                 });
                 if let Some(i) = hit {
-                    close();
-                    if let Some(pick) = MPICK.take() {
-                        pick(i);
-                    }
+                    pick_menu(i);
                     return 0;
                 }
             } else if k == Kind::Start {
                 if c == 13 {
-                    if launch(SEL.get()) {
-                        close();
+                    if !crate::mac() && OPEN_PIN_GROUP.get().is_some() {
+                        if activate_pin_group_sel() {
+                            close();
+                            return 0;
+                        }
+                    } else if !crate::mac() {
+                        if activate_start_sel(size(Kind::Start).0) {
+                            close();
+                            return 0;
+                        }
+                    } else {
+                        run_act(enter_target(), zeroed(), 0);
                         return 0;
                     }
                 } else {
+                    let mut changed = false;
                     QUERY.with_borrow_mut(|q| {
                         let all = SELALL.replace(false);
                         if c == 1 {
@@ -2421,16 +2194,25 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         } else if c == 127 {
                             // Ctrl+Backspace: the last word
                             if all { q.clear() } else { let t = q.trim_end().len(); q.truncate(q[..t].rfind(' ').map_or(0, |i| i + 1)); }
+                            changed = true;
                         } else if c == 8 {
                             if all { q.clear() } else { q.pop(); }
+                            changed = true;
                         } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
                             if all { q.clear() }
                             q.push(ch);
+                            changed = true;
                         }
                     });
-                    SCROLL.set(0);
-                    SEL.set(0);
-                    find_loose_exes(hw);
+                    if changed {
+                        close_pin_group(hw, false);
+                        cancel_pin_drag(true);
+                        QUERY_GEN.set(QUERY_GEN.get().wrapping_add(1));
+                        SCROLL.set(0);
+                        SCROLL_Y.set(0);
+                        SEL.set(0);
+                        find_loose_exes(hw);
+                    }
                 }
             }
             InvalidateRect(hw, null(), 0);
@@ -2461,20 +2243,148 @@ mod group_tests {
         let p = |s: &str| format!(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\{s}");
         assert_eq!(super::group_of(&p(r"Git\Git Bash.lnk")), Some("Git"));
         assert_eq!(super::group_of(&p("Paint.lnk")), None);
-        let paths = vec!["group:Git".to_string(), p(r"Git\Git Bash.lnk"), p(r"Git\Git GUI.lnk"), p("Paint.lnk"), p(r"Solo\Solo.lnk")];
-        assert_eq!(super::grouped(&paths, vec![], ""), [0, 3, 4]); // a folder with one app has no row: the app is listed
-        assert_eq!(super::grouped(&paths, vec![], "Git"), [0, 1, 2, 3, 4]);
-        assert_eq!(super::grouped(&paths, vec![3], ""), [3, 0, 4]);
+        let paths = ["group:Git".to_string(), p(r"Git\Git Bash.lnk"), p(r"Git\Git GUI.lnk"), p("Paint.lnk"), p(r"Solo\Solo.lnk")];
+        let keys: Vec<(Option<&str>, Option<&str>)> = paths.iter().map(|p| (super::group_of(p), p.strip_prefix(super::GROUP))).collect();
+        assert_eq!(super::grouped(&keys, vec![], ""), [0, 3, 4]); // a folder with one app has no row: the app is listed
+        assert_eq!(super::grouped(&keys, vec![], "Git"), [0, 1, 2, 3, 4]);
+        assert_eq!(super::grouped(&keys, vec![3], ""), [3, 0, 4]);
+        // an entry listed under another folder than its own (a Windows tool): it opens with that folder's row
+        let keys = [(None, Some("Windows Tools")), (Some("Windows Tools"), None), (Some("Windows Tools"), None), (None, None)];
+        assert_eq!(super::grouped(&keys, vec![], ""), [0, 3]);
+        assert_eq!(super::grouped(&keys, vec![], "Windows Tools"), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_list_leaves_out_what_windows_start_leaves_out() {
+        use super::Shown::*;
+        let w = r"c:\windows";
+        let lnk = |f, n, t| super::shown_like_windows(f, n, t, w, true); // a shortcut of the Start menu folders
+        let item = |f, n, t| super::shown_like_windows(f, n, t, w, false); // an Apps folder item or one of our own entries
+        // apps stay, wherever they sit
+        assert_eq!(lnk(None, "Bitwarden", r"c:\users\a\appdata\local\programs\bitwarden\bitwarden.exe"), App);
+        assert_eq!(lnk(Some("VideoLAN"), "VLC media player", r"c:\program files\videolan\vlc\vlc.exe"), App);
+        assert_eq!(item(None, "Calculator", "microsoft.windowscalculator_8wekyb3d8bbwe!app"), App);
+        assert_eq!(lnk(None, "Office", ""), App); // an advertised shortcut names no file
+        // ... also when they start a program of the Windows folder
+        assert_eq!(lnk(Some("Accessibility"), "Magnifier", r"c:\windows\system32\magnify.exe"), App);
+        assert_eq!(lnk(Some("Visual Studio 2026"), "Developer Command Prompt for VS", r"c:\windows\system32\cmd.exe"), App);
+        assert_eq!(lnk(None, "WSL", r"c:\windows\system32\wsl.exe"), App);
+        // manuals, web links, installers and uninstallers go
+        assert_eq!(lnk(Some("PuTTY (64-bit)"), "PuTTY Manual", r"c:\program files\putty\putty.chm"), No);
+        assert_eq!(lnk(Some("Python 3.12"), "Python 3.12 Manuals (64-bit)", r"c:\python312\doc\html\index.html"), No);
+        assert_eq!(item(Some("VideoLAN"), "Release Notes", r"{6d809377-6af0-444b-8957-a3773f02200e}\videolan\vlc\news.txt"), No);
+        assert_eq!(item(None, "Node.js website", "https://nodejs.org/"), No);
+        assert_eq!(item(None, "Nsight Redistributable", r"c:\programdata\nvidia\nsight.msi"), No);
+        assert_eq!(lnk(Some("ONLYOFFICE"), "Uninstall", r"c:\program files\onlyoffice\unins000.exe"), No);
+        assert_eq!(lnk(Some("Startup"), "Steam", r"c:\program files\steam\steam.exe"), No);
+        assert_eq!(lnk(None, "Administrative Tools", ""), No);
+        assert_eq!(item(None, "Windows Tools", "microsoft.windows.administrativetools"), No); // the folder row stands for it
+        // Windows' own tools: in Windows Tools
+        assert_eq!(lnk(Some("Administrative Tools"), "Services", r"c:\windows\system32\services.msc"), Tool);
+        assert_eq!(lnk(Some("System Tools"), "Command Prompt", r"c:\windows\system32\cmd.exe"), Tool);
+        assert_eq!(lnk(Some("Windows PowerShell"), "Windows PowerShell", r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"), Tool);
+        assert_eq!(item(None, "Component Services", r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\comexp.msc"), Tool);
+        assert_eq!(item(None, "Programs and Features", r"c:\windows\system32\appwiz.cpl"), Tool);
+        assert_eq!(item(None, "Windows App", r"c:\windowsapps\app.exe"), App); // "c:\windows" is not a prefix of "c:\windowsapps"
+    }
+
+    #[test]
+    fn apps_folder_ids_name_their_file() {
+        assert_eq!(super::apps_folder_target(r"C:\Tools\x.EXE").as_deref(), Some(r"c:\tools\x.exe"));
+        assert_eq!(super::apps_folder_target("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        assert_eq!(super::apps_folder_target("electron.app.Bitwarden"), None);
+        let win = std::env::var("SystemRoot").unwrap().to_lowercase();
+        assert_eq!(super::apps_folder_target(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"), Some(format!(r"{win}\system32\cmd.exe")));
+    }
+}
+
+#[cfg(test)]
+mod state_read_tests {
+    use super::*;
+
+    #[test]
+    fn only_replies_for_this_opening_and_revision_are_accepted() {
+        let ready = |generation, revision| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(42).unwrap();
+            ReadSlot { job: Some(ReadJob { generation, revision, rx }), revision: 3, ..ReadSlot::new() }
+        };
+        assert_eq!(ready(6, 3).take(7), None);
+        assert_eq!(ready(7, 2).take(7), None);
+        assert_eq!(ready(7, 3).take(7), Some(42));
+    }
+
+    #[test]
+    fn a_refresh_can_wait_behind_an_in_flight_read() {
+        let (tx, rx) = mpsc::channel();
+        let mut slot = ReadSlot { job: Some(ReadJob { generation: 1, revision: 0, rx }), ..ReadSlot::new() };
+        slot.requested = true;
+        assert_eq!(slot.take(2), None); // the previous opening is still reading
+        assert!(!slot.start(2, || 9));
+        assert!(slot.requested);
+        tx.send(1).unwrap();
+        assert_eq!(slot.take(2), None); // old reply is discarded and frees the worker slot
+        assert!(slot.start(2, || 9));
+        assert!(!slot.requested);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_exe_suffix_handles_unicode_paths() {
+        for path in ["", "exe", "微", "微信", "游戏库", "文件.gz", "工具.exe备份", "🙂中文"] {
+            assert!(!super::has_exe_suffix(path));
+        }
+        assert!(super::has_exe_suffix(r"C:\程序\微信.ExE"));
+        assert!(super::has_exe_suffix("tool.exe"));
+    }
+
     use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, GetUpdateRect, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
+
+    #[test]
+    fn outputs_mark_the_default_and_distinguish_identical_names() {
+        use winrust_common::audio::Dev;
+        let devices = ["LG", "USB", "LG"].map(|name| name.to_string());
+        let devices: Vec<_> = devices.into_iter().enumerate().map(|(i, name)| Dev { name, id: i.to_string(), default: i == 2 }).collect();
+        let items = super::output_items(&devices);
+        assert_eq!(items.iter().map(|it| (it.label.as_str(), it.on)).collect::<Vec<_>>(), [("1. LG", false), ("USB", false), ("2. LG", true)]);
+    }
+
+    #[test]
+    fn recent_apps_are_the_new_ones_then_the_last_used() {
+        use super::pick_recent;
+        let (day, now) = (24 * 3600, 1_000 * 24 * 3600);
+        // (index, installed, last used, launches)
+        let apps = [
+            (0, now - day, 0, 0),        // installed yesterday, never opened: new
+            (1, now - 3 * day, 0, 0),    // three days ago: new, after the newer one
+            (2, now - 30 * day, 0, 0),   // a month ago and never opened: neither new nor used
+            (3, now - day, now - 60, 1), // installed yesterday and opened since: used, not new
+            (4, 0, now - 3600, 9),       // used an hour ago
+            (5, 0, 0, 4),                // counted before use was timed: after the timed ones, by its count
+            (6, 0, 0, 7),
+        ];
+        assert_eq!(pick_recent(&apps, now, 6), (vec![0, 1, 3, 4, 6, 5], 2));
+        // the new ones take half the rows at most while used ones wait for the rest
+        assert_eq!(pick_recent(&apps, now, 2), (vec![0, 3], 1));
+        // nothing used yet (a new PC): the new ones fill the rows
+        assert_eq!(pick_recent(&apps[..3], now, 4), (vec![0, 1], 2));
+        assert_eq!(pick_recent(&apps, now, 0), (vec![], 0));
+        // a suite's shortcuts, made by one installer a minute and a half apart: two stand for all of them
+        let suite: Vec<_> = (0..9).map(|i| (i, now - day - 90 * i as u64, 0, 0)).chain([(9, now - 2 * day, 0, 0)]).collect();
+        assert_eq!(pick_recent(&suite, now, 6), (vec![0, 1, 9], 3));
+    }
 
     #[test]
     fn start_keeps_its_rows_on_a_short_screen() {
         use super::{rows_in, ROWS};
+        if crate::mac() {
+            // this machine's own style is the macOS one: lower rows and a lower foot, eight rows under the caption
+            assert_eq!(rows_in(66 + 26 + 8 * 36 + 72, 66 + 26), 8);
+            assert_eq!(rows_in(66 + 8 * 36 + 26 + 72, 66), 8, "a search: the rows the caption's room does not make nine");
+            return;
+        }
         assert_eq!(rows_in(640, 128), ROWS); // the usual panel: ten rows under the store banner
         assert_eq!(rows_in(640, 66), ROWS, "no banner: still ten, the panel keeps its size");
         assert_eq!(rows_in(480, 128), 6); // 1600x1200 at 200 %: a shorter panel, the search field stays on screen
@@ -2503,10 +2413,70 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_a_menu_drops_its_launcher_and_picking_runs_once() {
+        use super::{close, pick_menu, MPICK};
+        use std::rc::Rc;
+        let seen = Rc::new(std::cell::Cell::new(0));
+        for choose in [false, true] {
+            let value = seen.clone();
+            FLY.set(Some(Kind::Menu));
+            MPICK.set(Some(Box::new(move |i| value.set(i))));
+            if choose { pick_menu(1); } else { close(); }
+            assert_eq!(Rc::strong_count(&seen), 1);
+            assert_eq!(seen.get(), usize::from(choose));
+            assert!(MPICK.take().is_none());
+        }
+    }
+
+    #[test]
+    fn menu_header_is_only_clickable_with_an_action() {
+        use super::{act_at, rects, Act, MItem, MHEAD, MHEAD_ACT, MITEMS};
+        use std::ptr::null_mut;
+        MITEMS.set(vec![MItem::new("New window")]);
+        MHEAD.set(Some((null_mut(), "", "App".into(), "Running".into())));
+        MHEAD_ACT.set(None);
+        assert!(rects(Kind::Menu).iter().all(|(_, a)| *a != Act::MenuHead), "plain header is not a hit target");
+        MHEAD_ACT.set(Some(Box::new(|| {})));
+        let rs = rects(Kind::Menu);
+        let head = rs.iter().find(|(_, a)| *a == Act::MenuHead).unwrap().0;
+        let row = rs.iter().find(|(_, a)| *a == Act::Menu(0)).unwrap().0;
+        assert!(head.bottom < row.top, "header stays above the first item");
+        assert!(act_at(Kind::Menu, (head.left + head.right) / 2, (head.top + head.bottom) / 2).map(|a| a.1) == Some(Act::MenuHead));
+        MHEAD.set(None);
+        assert!(rects(Kind::Menu).iter().all(|(_, a)| *a != Act::MenuHead), "no header, no target");
+        MHEAD_ACT.set(None);
+        MITEMS.set(Vec::new());
+    }
+
+    #[test]
     fn layout_flip_both_ways() {
         assert_eq!(flip_layout("сркщьу"), "chrome");
         assert_eq!(flip_layout("ntktuhfv"), "телеграм");
         assert_eq!(flip_layout("vs code"), "мы сщву");
+    }
+
+    #[test]
+    fn wheel_only_scrolls_the_start_flyout() {
+        use super::*;
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(), WS_POPUP | WS_VISIBLE, -32000, -32000, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!hwnd.is_null());
+            FH.set(hwnd);
+            FLY.set(Some(Kind::Quick));
+            SCROLL_Y.set(80);
+            ValidateRect(hwnd, null());
+            proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
+            assert_eq!(SCROLL_Y.get(), 80);
+            assert_eq!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+
+            FLY.set(Some(Kind::Start));
+            proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
+            assert_eq!(SCROLL_Y.get(), 0);
+            assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+            FH.set(null_mut());
+            FLY.set(None);
+            DestroyWindow(hwnd);
+        }
     }
 
     /// The Win button always opens Start: a press right after a close is not dropped, and a state left saying "open" with no
@@ -2560,5 +2530,19 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+
+    #[test]
+    fn visible_order_hides_missing_radios_and_preserves_saved_order() {
+        let base = parse_order("");
+        let none = TileCaps { wifi: false, bluetooth: false, airplane: false, hotspot: false };
+        let vis = visible_order(base, none);
+        assert_eq!(vis, vec![3, 4, 5, 7, 8]);
+        assert_eq!(tile_rows_for(vis.len()), 2);
+        // Reordering visible tiles preserves hidden IDs so plugging in a USB adapter restores them.
+        let reordered = moved(base, 8, 3);
+        assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7]);
+        assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true }), vec![0, 2, 8, 3, 4, 5, 6, 7]);
+        assert_eq!(tile_rows_for(9), 3);
     }
 }

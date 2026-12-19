@@ -25,9 +25,40 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// `HKLM\x` -> (HKEY_LOCAL_MACHINE, "x" as UTF-16). None for an unknown root.
-fn split(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
+/// The names of a key's subkeys, read natively (empty when it has none or cannot be opened).
+pub fn subkeys(path: &str) -> Vec<String> {
     use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split(path) else { return vec![] };
+    let mut out = vec![];
+    let mut name = [0u16; 256]; // key names are at most 255 characters
+    unsafe {
+        let mut k = std::ptr::null_mut();
+        if RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut k) != 0 {
+            return out;
+        }
+        for i in 0.. {
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(k, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        RegCloseKey(k);
+    }
+    out
+}
+
+/// `HKLM\x` -> (HKEY_LOCAL_MACHINE, "x" as UTF-16). None for an unknown root.
+/// When `WINRUST_SID` is set (cross-account UAC), `HKCU\...` targets `HKU\<sid>\...` like `user_args` (#642).
+fn split(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
+    let sid = std::env::var(SID_ENV).ok().filter(|s| valid_sid(s));
+    split_for(path, sid.as_deref())
+}
+
+fn split_for(path: &str, sid: Option<&str>) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
+    use windows_sys::Win32::System::Registry::*;
+    let mapped = sid.filter(|s| valid_sid(s)).map(|s| for_user(path, s));
+    let path = mapped.as_deref().unwrap_or(path);
     let (root, sub) = path.split_once('\\').unwrap_or((path, ""));
     let root = match root.to_ascii_uppercase().as_str() {
         "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
@@ -88,7 +119,7 @@ pub fn values(path: &str) -> Vec<(String, u32, Vec<u8>)> {
 /// REG_SZ / REG_EXPAND_SZ data as text (as stored: %VARS% not expanded); None for other types.
 pub fn text(ty: u32, b: &[u8]) -> Option<String> {
     (ty == 1 || ty == 2).then(|| {
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&u).trim_end_matches('\0').to_string()
     })
 }
@@ -149,7 +180,11 @@ pub fn valid_sid(s: &str) -> bool {
 
 /// A reg.exe key argument aimed at the user `sid`: `HKCU\x` becomes `HKU\<sid>\x`. Anything else (HKLM, values, flags) is unchanged.
 pub fn for_user(arg: &str, sid: &str) -> String {
-    let rest = ["HKCU", "HKEY_CURRENT_USER"].iter().find_map(|p| arg.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with('\\')));
+    let rest = ["HKCU", "HKEY_CURRENT_USER"].iter().find_map(|p| {
+        (arg.len() >= p.len() && arg.is_char_boundary(p.len()) && arg[..p.len()].eq_ignore_ascii_case(p))
+            .then(|| &arg[p.len()..])
+            .filter(|r| r.is_empty() || r.starts_with('\\'))
+    });
     rest.map_or_else(|| arg.to_string(), |r| format!("HKU\\{sid}{r}"))
 }
 
@@ -171,6 +206,17 @@ mod tests {
         assert_eq!(for_user(r"HKCUX\a", "S-1-5-21-9"), r"HKCUX\a");
         assert_eq!(for_user("/v", "S-1-5-21-9"), "/v");
         assert!(valid_sid("S-1-5-21-1-2-3-1001") && !valid_sid("S-1-5-x; calc") && !valid_sid(""));
+    }
+
+    #[test]
+    fn native_split_follows_signed_in_user_hive() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", Some(sid)), Some((HKEY_USERS, w(r"S-1-5-21-1-2-3-1001\Software\rs-shell"))));
+        assert_eq!(split_for(r"hkcu\Software\rs-shell", Some(sid)), Some((HKEY_USERS, w(r"S-1-5-21-1-2-3-1001\Software\rs-shell"))));
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", None), Some((HKEY_CURRENT_USER, w(r"Software\rs-shell"))));
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", Some("not-a-sid")), Some((HKEY_CURRENT_USER, w(r"Software\rs-shell"))));
+        assert_eq!(split_for(r"HKLM\SOFTWARE\X", Some(sid)), Some((HKEY_LOCAL_MACHINE, w(r"SOFTWARE\X"))));
     }
 
     #[test]
@@ -207,5 +253,7 @@ mod tests {
         assert!(!exists(r"BAD\x", None));
         assert!(get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentMajorVersionNumber").is_some_and(|v| v >= 10));
         assert_eq!(get_dword(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName"), None, "REG_SZ is not a DWORD");
+        assert!(subkeys(r"HKLM\SOFTWARE").iter().any(|k| k == "Microsoft"));
+        assert!(subkeys(r"HKLM\SOFTWARE\no-such-key-winrust").is_empty());
     }
 }

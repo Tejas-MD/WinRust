@@ -12,7 +12,7 @@
 //! an app opened from the bar that asked for admin rights got a copy without them, quietly (WinRust Disk relaunched
 //! itself that way forever). Other callers keep `runas /trustlevel`; ShellExecuteW is the last resort.
 
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 /// CreateProcessW flag: no console window for the helper.
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -49,14 +49,35 @@ fn is_uri(t: &str) -> bool {
     }
 }
 
+/// The applet path given to `control.exe`: a full path stays as it is, a bare name gets System32.
+fn cpl_target(target: &str) -> String {
+    if target.contains(['\\', '/', ':']) {
+        target.to_string()
+    } else {
+        format!("{}\\System32\\{}", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()), target)
+    }
+}
+
 /// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
+/// `control.exe appwiz.cpl` finds the applet in System32 and hosts it the way the Run box does; a bare `.cpl` file
+/// handed to ShellExecuteW has no "open" verb on Windows 11 (SE_ERR_NOASSOC, returns 31), so it is mapped to `control.exe`.
 pub fn program(target: &str) -> bool {
     use std::os::windows::process::CommandExt;
     let target = target.trim().trim_matches('"');
     if target.is_empty() {
         return false;
+    }
+    if ext_of(target) == "cpl" {
+        // keep the applet path as the argument: `control.exe "C:\\Windows\\System32\\appwiz.cpl"` works for a full path too
+        let cpl = cpl_target(target);
+        if elevated() && as_session_user(&format!("\"control.exe\" \"{cpl}\"")) {
+            return true;
+        }
+        if shell_execute_args("control.exe", &cpl) {
+            return true;
+        }
     }
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
         if elevated() && as_session_user(&format!("\"{target}\"")) {
@@ -67,6 +88,39 @@ pub fn program(target: &str) -> bool {
         }
     }
     shell_execute(target)
+}
+
+/// Starts an executable with arguments using the desktop user's normal token.
+pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
+    use std::{os::windows::process::CommandExt, process::Stdio};
+    if elevated() {
+        let mut cmdline = quoted_arg(&exe.to_string_lossy());
+        for arg in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quoted_arg(arg));
+        }
+        return as_session_user(&cmdline)
+            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
+    }
+    Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Windows doubles backslashes before a literal quote or the closing quote of an argument.
+fn quoted_arg(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        out.extend(std::iter::repeat_n('\\', if c == '"' { 2 * slashes + 1 } else { slashes }));
+        out.push(c);
+        slashes = 0;
+    }
+    out.extend(std::iter::repeat_n('\\', 2 * slashes));
+    out.push('"');
+    out
 }
 
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
@@ -153,18 +207,23 @@ fn as_session_user(cmdline: &str) -> bool {
     }
 }
 
-/// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.cpl` / `.bat`.
+/// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.bat`.
 fn shell_execute(target: &str) -> bool {
+    shell_execute_args(target, "")
+}
+
+/// `ShellExecuteW("open", file, args)`: true when the shell started it.
+fn shell_execute_args(file: &str, args: &str) -> bool {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file) = (wide("open"), wide(target));
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
+    let (verb, file_w, args_w) = (wide("open"), wide(file), wide(args));
+    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file_w.as_ptr(), if args.is_empty() { null() } else { args_w.as_ptr() }, null(), SW_SHOWNORMAL) as isize > 32 }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_program;
+    use super::{cpl_target, is_program};
 
     #[test]
     fn programs_are_told_from_shell_targets() {
@@ -175,5 +234,14 @@ mod tests {
         for p in ["shell:MyComputerFolder", "ms-settings:", "https://example.com", r"C:\Users", "app.lnk", "regedit"] {
             assert!(!is_program(p), "{p} is not a program");
         }
+    }
+
+    #[test]
+    fn cpl_targets_become_control_args() {
+        // the Start list holds C:\Windows\System32\appwiz.cpl; the shell has no "open" verb for a raw .cpl, so it
+        // must go to control.exe (see program()): a full path stays as it is, a bare name gets System32
+        assert_eq!(cpl_target("appwiz.cpl").to_lowercase(), r"C:\Windows\System32\appwiz.cpl".to_lowercase());
+        assert_eq!(cpl_target(r"C:\Windows\System32\appwiz.cpl"), r"C:\Windows\System32\appwiz.cpl");
+        assert_eq!(cpl_target(r"D:\tools\test.cpl"), r"D:\tools\test.cpl");
     }
 }
